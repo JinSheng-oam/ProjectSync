@@ -89,7 +89,7 @@ impl RuleEngine {
             && (self.includes.is_empty() || self.includes.is_match(path))
     }
 
-    fn may_include_at_or_below(&self, path: &str) -> bool {
+    pub(crate) fn may_include_at_or_below(&self, path: &str) -> bool {
         self.include_parents
             .as_ref()
             .is_none_or(|parents| self.includes.is_match(path) || parents.is_match(path))

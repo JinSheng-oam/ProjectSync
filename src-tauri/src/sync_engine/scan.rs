@@ -245,13 +245,16 @@ pub(super) async fn scan_remote(
             {
                 continue;
             }
-            let relative = validate_relative_path(relative)?;
             if prop.is_collection {
-                if !rule_engine.is_excluded(&relative, true) {
+                if !rule_engine.is_excluded(relative, true)
+                    && rule_engine.may_include_at_or_below(relative)
+                {
+                    validate_relative_path(relative)?;
                     directories.push(dav_path);
                 }
                 continue;
             }
+            let relative = validate_relative_path(relative)?;
             if is_generated_conflict_copy(&relative) {
                 continue;
             }

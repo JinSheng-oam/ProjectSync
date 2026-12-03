@@ -7,7 +7,7 @@ const digest = crypto.createHash('sha256').update(contents).digest('base64');
 const wrongDigest = Buffer.alloc(32).toString('base64');
 const counts = { good: 0, bad: 0, corrupt: 0, mismatch: 0 };
 const files = new Map();
-const directories = new Set(['/']);
+const directories = new Set(['/', '/unreadable']);
 const etagFor = (data) => `"${crypto.createHash('sha256').update(data).digest('hex')}"`;
 const digestFor = (data) => crypto.createHash('sha256').update(data).digest('base64');
 const parentOf = (path) => path.slice(0, path.lastIndexOf('/')) || '/';
@@ -69,6 +69,7 @@ const server = http.createServer((req, res) => {
       return res.end();
     }
     if (req.method === 'PROPFIND') {
+      if (path === '/unreadable') { res.writeHead(403); return res.end(); }
       if (!directories.has(path) && !files.has(path)) { res.writeHead(404); return res.end(); }
       const entries = [xmlEntry(path, directories.has(path), files.get(path))];
       if (req.headers.depth === '1' && directories.has(path)) {

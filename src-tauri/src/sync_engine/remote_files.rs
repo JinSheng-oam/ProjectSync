@@ -390,6 +390,13 @@ async fn digest_verification_avoids_get_only_for_a_matching_server_digest() {
     })).await.unwrap().unwrap();
     let mut client = WebDavClient::new(&format!("http://127.0.0.1:{port}/"), "test", String::new(), true).unwrap();
     client.disable_proxy_for_test();
+    let include = SyncRuleDto {
+        id: None, rule_type: crate::domain::RuleType::Include, pattern: "*.md".into(),
+        priority: 0, enabled: true,
+    };
+    assert!(scan_remote(&client, "/", &[include], &[], &HashSet::new(), false).await.is_ok());
+    assert_eq!(scan_remote(&client, "/", &[], &[], &HashSet::new(), false).await.unwrap_err().code,
+        "DAV_PERMISSION_DENIED");
     let source = TempFile(std::env::temp_dir().join(format!("projectsync-digest-test-{}", uuid::Uuid::new_v4())));
     let contents = vec![b'a'; 1024 * 1024 + 7];
     tokio::fs::write(&source.0, &contents).await.unwrap();
