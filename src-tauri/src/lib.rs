@@ -10,6 +10,7 @@ mod security;
 mod startup;
 mod storage;
 mod sync_engine;
+mod updates;
 mod webdav;
 
 pub use app::AppState;
@@ -22,6 +23,11 @@ pub fn run() {
         .setup(|app| {
             let state = tauri::async_runtime::block_on(AppState::initialize(app.handle()))
                 .map_err(|error| std::io::Error::other(error.to_string()))?;
+            let updates = tauri::async_runtime::block_on(updates::AppUpdates::new(
+                state.db.clone(), app.package_info().version.clone(),
+            )).map_err(|error| std::io::Error::other(error.to_string()))?;
+            app.manage(updates.clone());
+            updates.start_background(app.handle().clone());
             app.manage(state.clone());
             state.start_background(app.handle().clone());
             install_tray(app)?;

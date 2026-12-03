@@ -20,6 +20,7 @@ interface CommandRailProps {
   conflicts: ConflictItemDto[];
   accounts: WebDavAccountDto[];
   deviceName: string;
+  version?: string;
   onOpenWizard: () => void;
 }
 
@@ -30,6 +31,7 @@ export function CommandRail({
   conflicts,
   accounts,
   deviceName,
+  version,
   onOpenWizard,
 }: CommandRailProps) {
   const unresolvedConflictsCount = conflicts.filter((c) => c.status === 'UNRESOLVED').length;
@@ -98,9 +100,9 @@ export function CommandRail({
             <div>
               <div className="font-semibold text-sm text-slate-900 dark:text-slate-100 flex items-center gap-1.5">
                 ProjectSync
-                <span className="text-[11px] font-mono px-1.5 py-0.2 bg-indigo-50 dark:bg-indigo-950 text-indigo-700 dark:text-indigo-300 border border-indigo-200 dark:border-indigo-800 rounded">
-                  v1.0
-                </span>
+                {version && <span className="text-[11px] font-mono px-1.5 py-0.2 bg-indigo-50 dark:bg-indigo-950 text-indigo-700 dark:text-indigo-300 border border-indigo-200 dark:border-indigo-800 rounded">
+                  v{version}
+                </span>}
               </div>
             </div>
           </div>

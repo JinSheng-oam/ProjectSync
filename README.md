@@ -22,4 +22,8 @@ AI 同步范围建议会发送相对路径和需求；AI 冲突合并会向配�
 
 构建 NSIS 或 MSI 安装包可运行 `.\build-installer.ps1`。本地开发页面使用 `http://localhost:1421`；浏览器预览使用模拟数据，真实 WebDAV 同步在桌面应用中运行。
 
+桌面版可在 **常规设置 → 应用更新** 手动检查版本，也可关闭自动检查。更新安装包经 SHA-256 校验后保存到 Windows「下载」目录，退出应用后手动运行安装包即可更新。
+
+发布更新时，统一更新 `src-tauri/tauri.conf.json`、`src-tauri/Cargo.toml` 和 `package.json` 中的版本号，将构建生成的 EXE 或 MSI 原名上传至匹配的 GitHub 正式 Release（如 `v1.1.0`），并将该 Release 设为最新。
+
 运行 `reinstall.bat` 或在 PowerShell 7 中运行 `.\reinstall.ps1`，会从当前源码重新打包。脚本按现有安装选择 MSI 或 NSIS（全新安装默认 NSIS），打包成功后请求 ProjectSync 退出，再安装新生成的包。可加 `-WhatIf` 查看计划。

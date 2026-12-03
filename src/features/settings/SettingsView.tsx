@@ -4,8 +4,12 @@ import { Button } from '../../components/common/UIComponents';
 import { api } from '../../services/api';
 import { SyncRootDto } from '../../types/dto';
 import { RemoteBackupCleanup } from './RemoteBackupCleanup';
+import { AppUpdateSettings } from './AppUpdateSettings';
+import type { AppUpdateController } from './useAppUpdates';
 
-export function SettingsView({ roots, onSaved }: { roots: SyncRootDto[]; onSaved: () => Promise<void> }) {
+export function SettingsView({ roots, onSaved, updates }: {
+  roots: SyncRootDto[]; onSaved: () => Promise<void>; updates: AppUpdateController;
+}) {
   const [deviceName, setDeviceName] = useState('ProjectSync Device');
   const [autostart, setAutostart] = useState(false);
   const [startMinimized, setStartMinimized] = useState(false);
@@ -108,6 +112,8 @@ export function SettingsView({ roots, onSaved }: { roots: SyncRootDto[]; onSaved
       </div>
 
       {error && <div role="alert" className="rounded-xl border border-rose-300 bg-rose-50 p-3 text-xs text-rose-800 dark:border-rose-800 dark:bg-rose-950/40 dark:text-rose-300">{error}</div>}
+
+      <AppUpdateSettings updates={updates} />
 
       <section className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-5 shadow-soft-sm space-y-4 transition-colors">
         <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100 flex items-center gap-2">

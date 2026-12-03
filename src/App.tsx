@@ -9,12 +9,14 @@ import { ConflictCenter } from './features/conflicts/ConflictCenter';
 import { WebDavManager } from './features/webdav/WebDavManager';
 import { SyncHistoryView } from './features/history/SyncHistoryView';
 import { SettingsView } from './features/settings/SettingsView';
+import { useAppUpdates } from './features/settings/useAppUpdates';
 import { AddProjectWizard } from './features/wizard/AddProjectWizard';
 import { ProjectManagementView } from './features/projects/ProjectManagementView';
 import { AiSettingsView } from './features/ai/AiSettingsView';
 import { AiMergeModal } from './features/ai/AiMergeModal';
 
 export function App() {
+  const updates = useAppUpdates();
   const {
     theme,
     toggleTheme,
@@ -87,6 +89,7 @@ export function App() {
         conflicts={conflicts}
         accounts={accounts}
         deviceName={deviceName}
+        version={updates.snapshot?.currentVersion}
         onOpenWizard={() => setIsWizardOpen(true)}
       />
 
@@ -109,6 +112,15 @@ export function App() {
             setAiSessionOpen(true);
           }}
         />
+
+        {currentNav !== 'settings' && updates.snapshot?.automatic && updates.snapshot.result.status === 'available' && (
+          <div role="status" className="mx-6 mt-3 flex items-center justify-between gap-3 rounded-xl border border-indigo-200 bg-indigo-50 px-3 py-2 text-xs text-indigo-800 dark:border-indigo-800 dark:bg-indigo-950 dark:text-indigo-200">
+            <span>ProjectSync {updates.snapshot.result.version} 可下载</span>
+            <button type="button" className="font-medium underline underline-offset-2" onClick={() => setCurrentNav('settings')}>
+              查看更新
+            </button>
+          </div>
+        )}
 
         {/* Scrollable View Container */}
         <main className="flex-1 overflow-y-auto p-6 bg-transparent">
@@ -196,7 +208,7 @@ export function App() {
 
               {currentNav === 'ai' && <AiSettingsView />}
 
-              {currentNav === 'settings' && <SettingsView roots={roots} onSaved={refreshAll} />}
+              {currentNav === 'settings' && <SettingsView roots={roots} onSaved={refreshAll} updates={updates} />}
             </>
           )}
         </main>

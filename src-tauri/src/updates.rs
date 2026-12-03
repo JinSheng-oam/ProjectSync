@@ -1,0 +1,663 @@
+use crate::{
+    domain::{api, ApiResult, AppError, AppResult},
+    filesystem::atomic_install_new_async,
+    security::unix_ms,
+    storage::Database,
+};
+use reqwest::{redirect::Policy, Client, Response, StatusCode};
+use semver::Version;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::{path::Path, sync::Arc, time::Duration};
+use tauri::{ipc::Channel, AppHandle, Emitter, Manager, State};
+use tokio::{
+    io::AsyncWriteExt,
+    sync::{Mutex, Notify},
+    time::Instant,
+};
+use url::Url;
+
+const REPOSITORY: &str = "JinSheng-oam/ProjectSync";
+const AUTO_CHECK_KEY: &str = "autoCheckForUpdates";
+const AUTO_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
+const MAX_METADATA: usize = 2 * 1024 * 1024;
+const MAX_INSTALLER: u64 = 512 * 1024 * 1024;
+const UPDATE_EVENT: &str = "app://update-state";
+
+#[derive(Clone)]
+pub(crate) struct AppUpdates {
+    inner: Arc<UpdateService>,
+}
+
+struct UpdateService {
+    db: Database,
+    current: Version,
+    client: Client,
+    state: Mutex<UpdateSnapshot>,
+    last_attempt: Mutex<Option<Instant>>,
+    checking: Mutex<()>,
+    downloading: Mutex<()>,
+    wake: Notify,
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct UpdateSnapshot {
+    current_version: String,
+    automatic: bool,
+    checked_at: Option<i64>,
+    checking: bool,
+    result: UpdateResult,
+}
+
+#[derive(Clone, Serialize)]
+#[serde(tag = "status", rename_all = "camelCase")]
+enum UpdateResult {
+    Idle,
+    Current,
+    NoRelease,
+    MissingInstaller {
+        version: String,
+    },
+    Available {
+        version: String,
+        installers: Vec<Installer>,
+    },
+    Failed {
+        message: String,
+    },
+}
+
+#[derive(Clone, Serialize)]
+struct Installer {
+    name: String,
+    size: u64,
+    #[serde(skip)]
+    sha256: [u8; 32],
+    #[serde(skip)]
+    url: Url,
+}
+
+#[derive(Deserialize)]
+struct Release {
+    tag_name: String,
+    draft: bool,
+    prerelease: bool,
+    assets: Vec<ReleaseAsset>,
+}
+
+#[derive(Deserialize)]
+struct ReleaseAsset {
+    name: String,
+    size: u64,
+    state: String,
+    digest: Option<String>,
+}
+
+#[derive(Clone, Serialize)]
+pub(crate) struct DownloadProgress {
+    received: u64,
+    total: u64,
+}
+
+impl AppUpdates {
+    pub(crate) async fn new(db: Database, current: Version) -> AppResult<Self> {
+        let automatic = db.setting(AUTO_CHECK_KEY).await?.as_deref() != Some("false");
+        let client = Client::builder()
+            .user_agent(format!("ProjectSync/{current}"))
+            .https_only(true)
+            .connect_timeout(Duration::from_secs(15))
+            .read_timeout(Duration::from_secs(30))
+            .redirect(Policy::custom(|attempt| {
+                if attempt.previous().len() >= 5 || !allowed_redirect(attempt.url()) {
+                    attempt.error("unexpected update download redirect")
+                } else {
+                    attempt.follow()
+                }
+            }))
+            .build()
+            .map_err(|error| AppError::new("UPDATE_CLIENT_FAILED", error.to_string()))?;
+        let state = UpdateSnapshot {
+            current_version: current.to_string(),
+            automatic,
+            checked_at: None,
+            checking: false,
+            result: UpdateResult::Idle,
+        };
+        Ok(Self {
+            inner: Arc::new(UpdateService {
+                db,
+                current,
+                client,
+                state: Mutex::new(state),
+                last_attempt: Mutex::new(None),
+                checking: Mutex::new(()),
+                downloading: Mutex::new(()),
+                wake: Notify::new(),
+            }),
+        })
+    }
+
+    pub(crate) fn start_background(&self, app: AppHandle) {
+        let updates = self.clone();
+        tauri::async_runtime::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            loop {
+                updates.check(&app, false).await;
+                tokio::select! {
+                    _ = tokio::time::sleep(Duration::from_secs(60)) => {}
+                    _ = updates.inner.wake.notified() => {}
+                }
+            }
+        });
+    }
+
+    async fn check(&self, app: &AppHandle, manual: bool) -> UpdateSnapshot {
+        let service = &self.inner;
+        let Ok(_check) = service.checking.try_lock() else {
+            return service.state.lock().await.clone();
+        };
+        {
+            let mut last_attempt = service.last_attempt.lock().await;
+            let mut state = service.state.lock().await;
+            if !manual
+                && (!state.automatic || last_attempt.is_some_and(|at| at.elapsed() < AUTO_INTERVAL))
+            {
+                return state.clone();
+            }
+            *last_attempt = Some(Instant::now());
+            state.checking = true;
+            let _ = app.emit(UPDATE_EVENT, &*state);
+        }
+
+        let result = fetch_release(service)
+            .await
+            .unwrap_or_else(|error| UpdateResult::Failed {
+                message: error.message,
+            });
+        let mut state = service.state.lock().await;
+        state.checking = false;
+        state.checked_at = Some(unix_ms());
+        state.result = result;
+        let _ = app.emit(UPDATE_EVENT, &*state);
+        state.clone()
+    }
+
+    async fn set_automatic(
+        &self,
+        enabled: bool,
+        on_change: impl FnOnce(&UpdateSnapshot),
+    ) -> AppResult<()> {
+        let mut state = self.inner.state.lock().await;
+        self.inner
+            .db
+            .set_setting(AUTO_CHECK_KEY, if enabled { "true" } else { "false" })
+            .await?;
+        state.automatic = enabled;
+        on_change(&state);
+        if enabled {
+            self.inner.wake.notify_one();
+        }
+        Ok(())
+    }
+
+    async fn download(
+        &self,
+        directory: &Path,
+        version: &str,
+        name: &str,
+        progress: Channel<DownloadProgress>,
+    ) -> AppResult<String> {
+        let service = &self.inner;
+        let _download = service
+            .downloading
+            .try_lock()
+            .map_err(|_| AppError::new("UPDATE_BUSY", "已有安装包正在下载"))?;
+        let installer = match &service.state.lock().await.result {
+            UpdateResult::Available {
+                version: available,
+                installers,
+            } if available == version => installers.iter().find(|item| item.name == name).cloned(),
+            _ => None,
+        }
+        .ok_or_else(|| AppError::new("UPDATE_STALE", "可下载的版本已变化，请重新检查更新"))?;
+
+        save_installer(&service.client, &installer, directory, |received| {
+            let _ = progress.send(DownloadProgress {
+                received,
+                total: installer.size,
+            });
+        })
+        .await
+        .map(|path| path.to_string_lossy().into_owned())
+    }
+}
+
+async fn save_installer(
+    client: &Client,
+    installer: &Installer,
+    directory: &Path,
+    progress: impl FnMut(u64),
+) -> AppResult<std::path::PathBuf> {
+    tokio::fs::create_dir_all(directory).await?;
+    let staging = directory.join(format!(".projectsync-update-{}.part", uuid::Uuid::new_v4()));
+    let mut file = tokio::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&staging)
+        .await?;
+    let result = async {
+        let response = client
+            .get(installer.url.clone())
+            .timeout(Duration::from_secs(15 * 60))
+            .send()
+            .await
+            .map_err(network_error)?;
+        write_verified_installer(response, installer, &mut file, progress).await
+    }
+    .await;
+    drop(file);
+    let result = async {
+        result?;
+        let destination = directory.join(&installer.name);
+        match atomic_install_new_async(&staging, &destination).await {
+            Ok(()) => Ok(destination),
+            Err(error) if error.code == "LOCAL_FILE_CHANGED" => {
+                let (stem, extension) = installer
+                    .name
+                    .rsplit_once('.')
+                    .expect("validated installer name");
+                let suffix = uuid::Uuid::new_v4().simple().to_string();
+                let unique = directory.join(format!("{stem}-{}.{extension}", &suffix[..8]));
+                atomic_install_new_async(&staging, &unique).await?;
+                Ok(unique)
+            }
+            Err(error) => Err(error),
+        }
+    }
+    .await;
+    let _ = tokio::fs::remove_file(staging).await;
+    result
+}
+
+async fn fetch_release(service: &UpdateService) -> AppResult<UpdateResult> {
+    let response = service
+        .client
+        .get(format!(
+            "https://api.github.com/repos/{REPOSITORY}/releases/latest"
+        ))
+        .header(reqwest::header::ACCEPT, "application/vnd.github+json")
+        .timeout(Duration::from_secs(30))
+        .send()
+        .await
+        .map_err(network_error)?;
+    if response.status() == StatusCode::NOT_FOUND {
+        return Ok(UpdateResult::NoRelease);
+    }
+    let mut response = response.error_for_status().map_err(network_error)?;
+    let mut body = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(network_error)? {
+        if body.len() + chunk.len() > MAX_METADATA {
+            return Err(AppError::new(
+                "UPDATE_INVALID_RELEASE",
+                "更新信息超过允许大小",
+            ));
+        }
+        body.extend_from_slice(&chunk);
+    }
+    let release = serde_json::from_slice::<Release>(&body)
+        .map_err(|_| AppError::new("UPDATE_INVALID_RELEASE", "无法读取 GitHub 发布信息"))?;
+    let architecture = match std::env::consts::ARCH {
+        "x86_64" => "x64",
+        "aarch64" => "arm64",
+        "x86" => "x86",
+        other => other,
+    };
+    select_installers(release, &service.current, architecture)
+}
+
+fn select_installers(
+    release: Release,
+    current: &Version,
+    architecture: &str,
+) -> AppResult<UpdateResult> {
+    if release.draft || release.prerelease {
+        return Ok(UpdateResult::NoRelease);
+    }
+    let version = Version::parse(
+        release
+            .tag_name
+            .strip_prefix('v')
+            .unwrap_or(&release.tag_name),
+    )
+    .map_err(|_| AppError::new("UPDATE_INVALID_VERSION", "GitHub 发布标签不是有效的版本号"))?;
+    if !version.pre.is_empty() {
+        return Ok(UpdateResult::NoRelease);
+    }
+    if !version.cmp_precedence(current).is_gt() {
+        return Ok(UpdateResult::Current);
+    }
+    let expected_names = [
+        format!("ProjectSync_{version}_{architecture}-setup.exe"),
+        format!("ProjectSync_{version}_{architecture}_en-US.msi"),
+    ];
+    let mut installers = Vec::new();
+    for name in expected_names {
+        let Some(asset) = release.assets.iter().find(|asset| {
+            asset.name == name
+                && asset.state == "uploaded"
+                && (1..=MAX_INSTALLER).contains(&asset.size)
+        }) else {
+            continue;
+        };
+        let Some(sha256) = asset.digest.as_deref().and_then(parse_sha256) else {
+            continue;
+        };
+        let mut url = Url::parse(&format!(
+            "https://github.com/{REPOSITORY}/releases/download/"
+        ))
+        .expect("static GitHub URL");
+        url.path_segments_mut()
+            .expect("GitHub URL has path")
+            .pop_if_empty()
+            .push(&release.tag_name)
+            .push(&name);
+        installers.push(Installer {
+            name,
+            size: asset.size,
+            sha256,
+            url,
+        });
+    }
+    let version = version.to_string();
+    if installers.is_empty() {
+        Ok(UpdateResult::MissingInstaller { version })
+    } else {
+        Ok(UpdateResult::Available {
+            version,
+            installers,
+        })
+    }
+}
+
+fn parse_sha256(digest: &str) -> Option<[u8; 32]> {
+    let hex = digest.strip_prefix("sha256:")?;
+    if hex.len() != 64 || !hex.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return None;
+    }
+    let mut bytes = [0; 32];
+    for (index, byte) in bytes.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&hex[index * 2..index * 2 + 2], 16).ok()?;
+    }
+    Some(bytes)
+}
+
+fn allowed_redirect(url: &Url) -> bool {
+    url.scheme() == "https"
+        && url.port_or_known_default() == Some(443)
+        && url.username().is_empty()
+        && url.password().is_none()
+        && matches!(
+            url.host_str(),
+            Some("release-assets.githubusercontent.com" | "objects.githubusercontent.com")
+        )
+}
+
+async fn write_verified_installer(
+    response: Response,
+    installer: &Installer,
+    file: &mut tokio::fs::File,
+    mut progress: impl FnMut(u64),
+) -> AppResult<()> {
+    let mut response = response.error_for_status().map_err(network_error)?;
+    if response.status() != StatusCode::OK {
+        return Err(AppError::new(
+            "UPDATE_DOWNLOAD_FAILED",
+            "GitHub 未返回完整安装包",
+        ));
+    }
+    let invalid = || {
+        AppError::new(
+            "UPDATE_INTEGRITY_FAILED",
+            "安装包大小或 SHA-256 校验失败，请重新下载",
+        )
+    };
+    if response
+        .content_length()
+        .is_some_and(|length| length != installer.size)
+    {
+        return Err(invalid());
+    }
+    let mut hasher = Sha256::new();
+    let mut received = 0;
+    let mut reported = 0;
+    progress(0);
+    while let Some(chunk) = response.chunk().await.map_err(network_error)? {
+        received += chunk.len() as u64;
+        if received > installer.size {
+            return Err(invalid());
+        }
+        hasher.update(&chunk);
+        file.write_all(&chunk).await?;
+        if received - reported >= 256 * 1024 || received == installer.size {
+            progress(received);
+            reported = received;
+        }
+    }
+    let sha256: [u8; 32] = hasher.finalize().into();
+    if received != installer.size || sha256 != installer.sha256 {
+        return Err(invalid());
+    }
+    file.sync_all().await?;
+    Ok(())
+}
+
+fn network_error(error: reqwest::Error) -> AppError {
+    let message = match error.status() {
+        Some(StatusCode::FORBIDDEN | StatusCode::TOO_MANY_REQUESTS) => {
+            "GitHub 暂时限制访问，请稍后重试".into()
+        }
+        Some(status) => format!("GitHub 返回 HTTP {}", status.as_u16()),
+        None if error.is_timeout() => "连接 GitHub 超时，请检查网络后重试".into(),
+        None => "无法从 GitHub 获取更新，请检查网络后重试".into(),
+    };
+    AppError::retryable("UPDATE_NETWORK_ERROR", message)
+}
+
+#[tauri::command]
+pub(crate) async fn get_update_state(updates: State<'_, AppUpdates>) -> ApiResult<UpdateSnapshot> {
+    Ok(updates.inner.state.lock().await.clone())
+}
+
+#[tauri::command]
+pub(crate) async fn check_app_update(
+    app: AppHandle,
+    updates: State<'_, AppUpdates>,
+) -> ApiResult<UpdateSnapshot> {
+    Ok(updates.check(&app, true).await)
+}
+
+#[tauri::command]
+pub(crate) async fn set_auto_update_check(
+    app: AppHandle,
+    updates: State<'_, AppUpdates>,
+    enabled: bool,
+) -> ApiResult<()> {
+    api(updates
+        .set_automatic(enabled, |state| {
+            let _ = app.emit(UPDATE_EVENT, state);
+        })
+        .await)
+}
+
+#[tauri::command]
+pub(crate) async fn download_app_update(
+    app: AppHandle,
+    updates: State<'_, AppUpdates>,
+    version: String,
+    name: String,
+    progress: Channel<DownloadProgress>,
+) -> ApiResult<String> {
+    api(async {
+        let directory = app
+            .path()
+            .download_dir()
+            .map_err(|_| AppError::new("UPDATE_DOWNLOAD_PATH", "无法找到 Windows 下载目录"))?;
+        updates
+            .download(&directory, &version, &name, progress)
+            .await
+    }
+    .await)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{
+        io::{BufRead, BufReader, Write},
+        net::TcpListener,
+    };
+
+    #[tokio::test]
+    async fn automatic_check_preference_survives_reopen() {
+        let path =
+            std::env::temp_dir().join(format!("psync-update-test-{}.db", uuid::Uuid::new_v4()));
+        for (expected, next) in [(true, false), (false, true), (true, true)] {
+            let db = Database::open(&path).await.unwrap();
+            let updates = AppUpdates::new(db.clone(), Version::new(1, 0, 0))
+                .await
+                .unwrap();
+            assert_eq!(updates.inner.state.lock().await.automatic, expected);
+            updates
+                .set_automatic(next, |state| assert_eq!(state.automatic, next))
+                .await
+                .unwrap();
+            db.pool.close().await;
+        }
+        // The SQLite worker can hold its file handle briefly after pool.close().
+        for attempt in 0..20 {
+            match tokio::fs::remove_file(&path).await {
+                Ok(()) => return,
+                Err(error) if attempt < 19 && error.raw_os_error() == Some(32) => {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+                Err(error) => panic!("could not remove test database: {error}"),
+            }
+        }
+    }
+
+    fn release(tag: &str, digest: Option<&str>) -> Release {
+        let version = tag.trim_start_matches('v');
+        let asset = |name| ReleaseAsset {
+            name,
+            size: 12,
+            state: "uploaded".into(),
+            digest: digest.map(str::to_owned),
+        };
+        Release {
+            tag_name: tag.into(),
+            draft: false,
+            prerelease: false,
+            assets: vec![
+                asset(format!("ProjectSync_{version}_x64-setup.exe")),
+                asset(format!("ProjectSync_{version}_x64_en-US.msi")),
+                asset(format!("ProjectSync_{version}_arm64-setup.exe")),
+                asset("unrelated.exe".into()),
+            ],
+        }
+    }
+
+    #[test]
+    fn only_offers_newer_stable_versions_with_matching_verified_installers() {
+        let current = Version::parse("1.2.0").unwrap();
+        let digest = format!("sha256:{}", "ab".repeat(32));
+        for tag in ["v1.1.9", "v1.2.0"] {
+            assert!(matches!(
+                select_installers(release(tag, Some(&digest)), &current, "x64").unwrap(),
+                UpdateResult::Current
+            ));
+        }
+        assert!(matches!(
+            select_installers(release("v1.10.0-beta.1", Some(&digest)), &current, "x64").unwrap(),
+            UpdateResult::NoRelease
+        ));
+        assert!(matches!(
+            select_installers(release("v1.10.0", None), &current, "x64").unwrap(),
+            UpdateResult::MissingInstaller { .. }
+        ));
+        let result = select_installers(release("v1.10.0", Some(&digest)), &current, "x64").unwrap();
+        let json = serde_json::to_value(&result).unwrap();
+        assert_eq!(json["status"], "available");
+        assert_eq!(json["version"], "1.10.0");
+        let UpdateResult::Available { installers, .. } = result else {
+            panic!("expected update")
+        };
+        assert_eq!(installers.len(), 2);
+        assert_eq!(installers[0].url.as_str(), "https://github.com/JinSheng-oam/ProjectSync/releases/download/v1.10.0/ProjectSync_1.10.0_x64-setup.exe");
+        assert_eq!(installers[1].sha256, [0xab; 32]);
+    }
+
+    fn serve_once(body: &'static [u8]) -> Url {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut reader = BufReader::new(&stream);
+            let mut line = String::new();
+            loop {
+                if reader.read_line(&mut line).unwrap() == 0 || line == "\r\n" {
+                    break;
+                }
+                line.clear();
+            }
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            )
+            .unwrap();
+            stream.write_all(body).unwrap();
+        });
+        Url::parse(&format!("http://{address}/package.exe")).unwrap()
+    }
+
+    #[tokio::test]
+    async fn download_preserves_existing_files_and_never_publishes_invalid_bytes() {
+        let directory =
+            std::env::temp_dir().join(format!("psync-update-test-{}", uuid::Uuid::new_v4()));
+        tokio::fs::create_dir(&directory).await.unwrap();
+        let existing = directory.join("ProjectSync_1.2.1_x64-setup.exe");
+        tokio::fs::write(&existing, b"existing").await.unwrap();
+        let client = Client::builder().no_proxy().build().unwrap();
+        let mut installer = Installer {
+            name: "ProjectSync_1.2.1_x64-setup.exe".into(),
+            size: 4,
+            sha256: Sha256::digest(b"good").into(),
+            url: serve_once(b"bad!"),
+        };
+        let bad = save_installer(&client, &installer, &directory, |_| {}).await;
+        assert_eq!(bad.unwrap_err().code, "UPDATE_INTEGRITY_FAILED");
+        let mut files = tokio::fs::read_dir(&directory).await.unwrap();
+        assert_eq!(files.next_entry().await.unwrap().unwrap().path(), existing);
+        assert!(files.next_entry().await.unwrap().is_none());
+        drop(files);
+
+        installer.url = serve_once(b"good");
+        let mut reported = Vec::new();
+        let saved = save_installer(&client, &installer, &directory, |bytes| {
+            reported.push(bytes)
+        })
+        .await
+        .unwrap();
+        assert_eq!(reported, [0, 4]);
+        assert_ne!(saved, existing);
+        assert_eq!(tokio::fs::read(&existing).await.unwrap(), b"existing");
+        assert_eq!(tokio::fs::read(&saved).await.unwrap(), b"good");
+        tokio::fs::remove_file(saved).await.unwrap();
+        tokio::fs::remove_file(existing).await.unwrap();
+        tokio::fs::remove_dir(directory).await.unwrap();
+    }
+}
