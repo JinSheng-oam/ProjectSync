@@ -21,10 +21,7 @@ pub(super) async fn reconcile_migration_line_endings(
         }
 
         let normalized_sql = migration.sql.replace("\r\n", "\n");
-        let lf_checksum = checksum_for_migration_sql(migration, normalized_sql.clone());
-        let crlf_checksum =
-            checksum_for_migration_sql(migration, normalized_sql.replace('\n', "\r\n"));
-        if applied_checksum != lf_checksum && applied_checksum != crlf_checksum {
+        if !matches_line_ending_variant(migration, &normalized_sql, &applied_checksum) {
             return Err(AppError::new(
                 "DATABASE_MIGRATION_FAILED",
                 format!(
@@ -51,6 +48,47 @@ pub(super) async fn reconcile_migration_line_endings(
     }
     tx.commit().await?;
     Ok(())
+}
+
+fn matches_line_ending_variant(
+    migration: &sqlx::migrate::Migration,
+    normalized_sql: &str,
+    applied_checksum: &[u8],
+) -> bool {
+    let lf_checksum = checksum_for_migration_sql(migration, normalized_sql.to_string());
+    if applied_checksum == lf_checksum.as_slice() {
+        return true;
+    }
+    let crlf_checksum = checksum_for_migration_sql(migration, normalized_sql.replace('\n', "\r\n"));
+    if applied_checksum == crlf_checksum.as_slice() {
+        return true;
+    }
+
+    // Earlier Windows checkouts could embed mixed LF/CRLF in small migration files.
+    let newline_count = normalized_sql.bytes().filter(|&b| b == b'\n').count();
+    if newline_count == 0 || newline_count > 8 {
+        return false;
+    }
+
+    let segments: Vec<&str> = normalized_sql.split('\n').collect();
+    let total_variants = 1usize << newline_count;
+    for mask in 1..total_variants - 1 {
+        let mut candidate = String::with_capacity(normalized_sql.len() + newline_count);
+        for (idx, segment) in segments.iter().enumerate() {
+            candidate.push_str(segment);
+            if idx < newline_count {
+                if (mask & (1 << idx)) != 0 {
+                    candidate.push_str("\r\n");
+                } else {
+                    candidate.push('\n');
+                }
+            }
+        }
+        if checksum_for_migration_sql(migration, candidate).as_slice() == applied_checksum {
+            return true;
+        }
+    }
+    false
 }
 
 fn checksum_for_migration_sql(migration: &sqlx::migrate::Migration, sql: String) -> Vec<u8> {
@@ -118,12 +156,68 @@ mod tests {
         assert_eq!(sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM pragma_foreign_key_check").fetch_one(&db.pool).await.unwrap(), 0);
         db.pool.close().await;
         drop(db);
+        remove_test_dir(&dir).await;
+    }
+
+    #[tokio::test]
+    async fn reconciles_mixed_line_ending_checksum_and_rejects_tampered_checksum() {
+        let dir = std::env::temp_dir().join(format!("projectsync-migration-{}", uuid::Uuid::new_v4()));
+        tokio::fs::create_dir(&dir).await.unwrap();
+        let path = dir.join("data.db");
+
+        let db = Database::open(&path).await.unwrap();
+        let migrator = sqlx::migrate!("./migrations");
+        let migration_2 = migrator.iter().find(|m| m.version == 2).unwrap();
+        let mixed_sql = migration_2
+            .sql
+            .replace("\r\n", "\n")
+            .replacen('\n', "\n", 1);
+        let mut mixed_lines = mixed_sql.split('\n');
+        let first = mixed_lines.next().unwrap();
+        let second = mixed_lines.next().unwrap();
+        let mixed_eol_sql = format!("{first}\n{second}\r\n");
+        let mixed_checksum = checksum_for_migration_sql(migration_2, mixed_eol_sql);
+
+        sqlx::query("UPDATE _sqlx_migrations SET checksum = ? WHERE version = 2")
+            .bind(&mixed_checksum)
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        db.pool.close().await;
+        drop(db);
+
+        let reopened = Database::open(&path).await.unwrap();
+        let stored_checksum: Vec<u8> =
+            sqlx::query_scalar("SELECT checksum FROM _sqlx_migrations WHERE version = 2")
+                .fetch_one(&reopened.pool)
+                .await
+                .unwrap();
+        assert_eq!(stored_checksum.as_slice(), migration_2.checksum.as_ref());
+
+        sqlx::query("UPDATE _sqlx_migrations SET checksum = ? WHERE version = 2")
+            .bind(b"tampered-checksum".as_slice())
+            .execute(&reopened.pool)
+            .await
+            .unwrap();
+        reopened.pool.close().await;
+        drop(reopened);
+
+        let Err(err) = Database::open(&path).await else {
+            panic!("expected DATABASE_MIGRATION_FAILED for tampered checksum");
+        };
+        assert_eq!(err.code, "DATABASE_MIGRATION_FAILED");
+
+        remove_test_dir(&dir).await;
+    }
+
+    async fn remove_test_dir(dir: &std::path::Path) {
         // SQLite's Windows worker can release its file handles just after close.
         for attempt in 0..20 {
-            match tokio::fs::remove_dir_all(&dir).await {
+            match tokio::fs::remove_dir_all(dir).await {
                 Ok(()) => break,
-                Err(error) if attempt < 19 && error.kind() == std::io::ErrorKind::PermissionDenied
-                    || attempt < 19 && error.raw_os_error() == Some(32) =>
+                Err(error)
+                    if (attempt < 19 && error.kind() == std::io::ErrorKind::PermissionDenied)
+                        || (attempt < 19 && error.raw_os_error() == Some(32)) =>
                 {
                     tokio::time::sleep(Duration::from_millis(50)).await;
                 }
