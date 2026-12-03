@@ -688,17 +688,6 @@ fn move_to_trash_checked(
     source: &Path,
     expected_hash: Option<&str>,
 ) -> AppResult<PathBuf> {
-    let source_meta = fs::symlink_metadata(source)
-        .map_err(|e| AppError::new("LOCAL_TRASH_FAILED", e.to_string()))?;
-    if source_meta.file_type().is_symlink()
-        || is_reparse_point(&source_meta)
-        || !source_meta.is_file()
-    {
-        return Err(AppError::new(
-            "LOCAL_PATH_INVALID",
-            "回收站目标不是普通文件",
-        ));
-    }
     let safe = validate_relative_path(relative_path)?;
     let destination = data_dir
         .join("trash")
@@ -713,17 +702,7 @@ fn move_to_trash_checked(
         .parent()
         .ok_or_else(|| AppError::new("LOCAL_PATH_INVALID", "回收站路径无效"))?;
     fs::create_dir_all(parent)?;
-    let mut source_options = OpenOptions::new();
-    source_options.read(true);
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::OpenOptionsExt;
-        use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_DELETE, FILE_SHARE_READ};
-        source_options.share_mode(FILE_SHARE_READ | FILE_SHARE_DELETE);
-    }
-    let mut input = source_options
-        .open(source)
-        .map_err(|e| AppError::new("LOCAL_TRASH_FAILED", format!("无法读取待回收文件：{e}")))?;
+    let mut input = open_for_recycle(source)?;
     let source_hash = hash_reader(&mut input)?;
     if expected_hash.is_some_and(|expected| expected != source_hash) {
         return Err(AppError::retryable("LOCAL_FILE_CHANGED", "回收前本地文件发生变化；原文件已保留"));
@@ -750,13 +729,86 @@ fn move_to_trash_checked(
             "文件在移入回收站期间发生变化",
         ));
     }
-    fs::remove_file(source).map_err(|e| {
+    remove_recycled_source(&input, source).map_err(|e| {
         AppError::new(
             "LOCAL_TRASH_FAILED",
             format!("回收站副本已创建，但无法移除原文件：{e}"),
         )
     })?;
+    drop(input);
     Ok(destination)
+}
+
+fn open_for_recycle(source: &Path) -> AppResult<File> {
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::{
+            DELETE, FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_READ, FILE_SHARE_READ,
+        };
+        options.access_mode(FILE_GENERIC_READ | DELETE)
+            .share_mode(FILE_SHARE_READ)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    #[cfg(not(windows))]
+    if fs::symlink_metadata(source)?.file_type().is_symlink() {
+        return Err(AppError::new("LOCAL_PATH_INVALID", "回收站目标不是普通文件"));
+    }
+    let file = options.open(source).map_err(|error| {
+        AppError::retryable("LOCAL_TRASH_FAILED", format!("无法独占待回收文件：{error}"))
+    })?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() || is_reparse_point(&metadata) {
+        return Err(AppError::new("LOCAL_PATH_INVALID", "回收站目标不是普通文件"));
+    }
+    Ok(file)
+}
+
+#[cfg(windows)]
+fn remove_recycled_source(file: &File, _source: &Path) -> std::io::Result<()> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FileDispositionInfo, SetFileInformationByHandle, FILE_DISPOSITION_INFO,
+    };
+
+    let disposition = FILE_DISPOSITION_INFO { DeleteFile: 1 };
+    // The handle is open with DELETE access and still denies rename and writes.
+    let result = unsafe {
+        SetFileInformationByHandle(
+            file.as_raw_handle(),
+            FileDispositionInfo,
+            (&disposition as *const FILE_DISPOSITION_INFO).cast(),
+            std::mem::size_of_val(&disposition) as u32,
+        )
+    };
+    if result == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn remove_recycled_source(_file: &File, source: &Path) -> std::io::Result<()> {
+    fs::remove_file(source)
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn recycle_handle_prevents_concurrent_rename() {
+    let base = std::env::temp_dir().join(format!("projectsync-recycle-handle-{}", uuid::Uuid::new_v4()));
+    fs::create_dir(&base).unwrap();
+    let source = base.join("source.md");
+    let renamed = base.join("renamed.md");
+    fs::write(&source, "original").unwrap();
+    let handle = open_for_recycle(&source).unwrap();
+    let rename = fs::rename(&source, &renamed);
+    drop(handle);
+    assert!(rename.is_err());
+    assert_eq!(fs::read_to_string(&source).unwrap(), "original");
+    fs::remove_file(&source).unwrap();
+    fs::remove_dir(&base).unwrap();
 }
 
 pub async fn move_to_trash_if_unchanged_async(data_dir: &Path, root_id: &str, relative_path: &str, source: &Path, expected_hash: &str) -> AppResult<PathBuf> {
