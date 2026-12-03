@@ -26,7 +26,9 @@ mod tests {
         let (id, ready) = db.prepare_task("r", "notes.md", &action, 4, Some("local"), None, Some("old")).await.unwrap();
         assert!(ready);
         db.set_task(&id, TaskStatus::Failed, 0, None).await.unwrap();
-        assert!(!db.prepare_task("r", "notes.md", &action, 4, Some("local"), None, Some("old")).await.unwrap().1);
+        let (deferred, ready) = db.prepare_task("r", "notes.md", &action, 4, Some("local"), None, Some("old")).await.unwrap();
+        assert!(!ready);
+        assert_eq!(db.deferred_task_status(&deferred).await.unwrap(), Some(TaskStatus::Failed));
         assert!(db.prepare_task("r", "notes.md", &action, 4, Some("local"), None, Some("new")).await.unwrap().1);
     }
 
@@ -54,6 +56,7 @@ mod tests {
         assert!(db.remote_trash_task(&upload).await.is_err());
         let (root, path) = db.remote_trash_task(&trash).await.unwrap();
         db.acknowledge_remote_trash(&root, &path).await.unwrap();
+        assert_eq!(db.deferred_task_status(&trash).await.unwrap(), None);
         assert_eq!(db.tasks(20).await.unwrap().into_iter().map(|task| task.id).collect::<Vec<_>>(), vec![upload]);
         assert!(!db.prepare_task(&root, &path, &SyncAction::Blocked, 1, None, None, None).await.unwrap().1);
         assert!(db.prepare_task(&root, &path, &SyncAction::MoveRemoteToTrash, 1, None, etag, None).await.unwrap().1);
@@ -263,6 +266,16 @@ impl Database {
             .await?
             .ok_or_else(|| AppError::new("TASK_NOT_FOUND", "同步任务不存在"))?;
         Ok(row.get::<i64, _>("attempts").max(0) as u32)
+    }
+
+    pub async fn deferred_task_status(&self, task_id: &str) -> AppResult<Option<TaskStatus>> {
+        let status: Option<String> = sqlx::query_scalar(
+            "SELECT status FROM sync_tasks WHERE id=? AND last_error_code IS NOT 'REMOTE_TRASH_ACKNOWLEDGED'",
+        )
+        .bind(task_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(status.as_deref().map(TaskStatus::from_db))
     }
 
     pub async fn task_status(&self, task_id: &str) -> AppResult<TaskStatus> {

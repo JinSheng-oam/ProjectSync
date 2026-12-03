@@ -531,7 +531,7 @@ impl SyncCoordinator {
                     if let Some(download) = PendingDownload::from_plan(&item) {
                         pending_downloads.push(download);
                     }
-                    summary.skipped += 1;
+                    self.record_deferred_task(&task, summary).await?;
                 }
                 continue;
             }
@@ -650,7 +650,7 @@ impl SyncCoordinator {
                         )
                         .await?;
                     if !ready {
-                        summary.skipped += 1;
+                        self.record_deferred_task(&task, summary).await?;
                         continue;
                     }
                     self.db
@@ -715,7 +715,7 @@ impl SyncCoordinator {
                         summary.failed += failed;
                         summary.blocked += blocked;
                     } else {
-                        summary.skipped += 1;
+                        self.record_deferred_task(&task, summary).await?;
                     }
                 }
             }
@@ -774,11 +774,26 @@ impl SyncCoordinator {
                 summary.failed += failed;
                 summary.blocked += blocked;
             } else {
-                summary.skipped += 1;
+                self.record_deferred_task(&task, summary).await?;
             }
         }
-        if !root.initial_sync_completed && summary.failed == 0 && summary.blocked == 0 {
+        if !root.initial_sync_completed
+            && summary.failed == 0
+            && summary.blocked == 0
+            && summary.conflicts == 0
+            && pending_downloads.is_empty()
+        {
             self.db.mark_initial_completed(&root.id).await?;
+        }
+        Ok(())
+    }
+
+    async fn record_deferred_task(&self, task_id: &str, summary: &mut SyncSummaryDto) -> AppResult<()> {
+        use crate::domain::TaskStatus;
+        match self.db.deferred_task_status(task_id).await? {
+            Some(TaskStatus::Blocked) => summary.blocked += 1,
+            Some(TaskStatus::Failed | TaskStatus::RetryWait) => summary.failed += 1,
+            _ => summary.skipped += 1,
         }
         Ok(())
     }
