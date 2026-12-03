@@ -426,8 +426,9 @@ impl SyncCoordinator {
         let ignored = old_baseline
             .iter()
             .filter(|entry| {
-                !rule_engine.includes(&entry.relative_path)
-                    || git_tracked_paths.contains(&entry.path_key)
+                entry.sync_state != "IGNORED"
+                    && (!rule_engine.includes(&entry.relative_path)
+                        || git_tracked_paths.contains(&entry.path_key))
             })
             .map(|entry| entry.relative_path.clone())
             .collect::<Vec<_>>();
@@ -476,7 +477,7 @@ impl SyncCoordinator {
             .set_account_status(&root.account_id, "ONLINE")
             .await?;
         self.db
-            .update_scan(&root.id, &local, &remote, true, true)
+            .update_scan(&root.id, &local, &remote, &old_baseline, true, true)
             .await?;
         let baseline = self.db.baselines(&root.id).await?;
         self.db.set_root_status(&root.id, "PLANNING").await?;
@@ -491,6 +492,8 @@ impl SyncCoordinator {
             &capabilities,
         );
         self.db.set_root_status(&root.id, "SYNCING").await?;
+        let pending_paths = self.db.paths_needing_reconciliation(&root.id).await?;
+        let baseline_by_key: HashMap<_, _> = baseline.iter().map(|entry| (entry.path_key.as_str(), entry)).collect();
         let mut transfer_jobs = Vec::new();
         let mut local_recycle = Vec::new();
         let mut pending_downloads = Vec::new();
@@ -538,15 +541,30 @@ impl SyncCoordinator {
             match item.action {
                 SyncAction::Skip => summary.skipped += 1,
                 SyncAction::MarkClean => {
+                    let key = path_key(&item.path);
+                    let equivalent = line_ending_equivalent.contains(&key);
+                    if let (Some(local), Some(remote), Some(base)) = (
+                        item.local.as_ref(), item.remote.as_ref(), baseline_by_key.get(key.as_str()),
+                    ) {
+                        if !pending_paths.contains(&key)
+                            && base.baseline_state == "PRESENT"
+                            && base.base_hash.as_deref() == Some(local.hash.as_str())
+                            && base.base_remote_hash.as_deref() == Some(remote.hash.as_str())
+                            && base.base_size == local.size
+                            && base.base_mtime_ms == local.mtime_ns / 1_000_000
+                            && (base.sync_state == "LINE_ENDINGS_EQUIVALENT") == equivalent
+                        {
+                            summary.skipped += 1;
+                            continue;
+                        }
+                    }
                     let hash = item
                         .local
                         .as_ref()
                         .map(|v| v.hash.as_str())
                         .or_else(|| item.remote.as_ref().map(|v| v.hash.as_str()));
                     if item.local.is_none() && item.remote.is_none() {
-                        let previous_hash = baseline
-                            .iter()
-                            .find(|entry| entry.path_key == path_key(&item.path))
+                        let previous_hash = baseline_by_key.get(key.as_str())
                             .and_then(|entry| entry.base_hash.as_deref());
                         self.db
                             .add_tombstone(
@@ -582,7 +600,7 @@ impl SyncCoordinator {
                         .await?;
                     if item.local.is_some()
                         && item.remote.is_some()
-                        && line_ending_equivalent.contains(&path_key(&item.path))
+                        && equivalent
                     {
                         self.db
                             .mark_line_endings_equivalent(&root.id, &item.path)
@@ -597,10 +615,8 @@ impl SyncCoordinator {
                     summary.skipped += 1;
                 }
                 SyncAction::CreateConflictCopy => {
-                    let base = baseline
-                        .iter()
-                        .find(|b| b.path_key == path_key(&item.path))
-                        .and_then(|b| b.base_hash.as_deref());
+                    let key = path_key(&item.path);
+                    let base = baseline_by_key.get(key.as_str()).and_then(|b| b.base_hash.as_deref());
                     let (conflict_id, created) =
                         self.db.create_conflict(&root.id, &item, base).await?;
                     summary.conflicts += 1;

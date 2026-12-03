@@ -5,6 +5,50 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    async fn identical_scans_do_not_rewrite_files_and_partial_scans_keep_unseen_entries() {
+        let pool = SqlitePoolOptions::new().max_connections(1)
+            .connect_with(SqliteConnectOptions::new().in_memory(true).foreign_keys(false))
+            .await.unwrap();
+        sqlx::migrate!("./migrations").run(&pool).await.unwrap();
+        let db = Database { pool, path: PathBuf::new() };
+        let local = LocalEntry {
+            relative_path: "notes.md".into(), path_key: "notes.md".into(),
+            absolute_path: "notes.md".into(), hash: "local".into(), size: 3, mtime_ns: 5,
+        };
+        let mut remote = RemoteEntry {
+            relative_path: "notes.md".into(), path_key: "notes.md".into(),
+            hash: "remote".into(), size: 4, modified_at: 6, etag: Some(r#""v1""#.into()),
+            is_collection: false,
+        };
+        let changes = || async {
+            sqlx::query_scalar::<_, i64>("SELECT total_changes()")
+                .fetch_one(&db.pool).await.unwrap()
+        };
+        db.update_scan("root", &[local.clone()], &[remote.clone()], &[], true, true).await.unwrap();
+        db.update_base("root", "notes.md", Some("local"), Some(&local), Some(&remote)).await.unwrap();
+        db.mark_line_endings_equivalent("root", "notes.md").await.unwrap();
+        let previous = db.baselines("root").await.unwrap();
+        let before = changes().await;
+        db.update_scan("root", &[local.clone()], &[remote.clone()], &previous, true, true).await.unwrap();
+        assert_eq!(changes().await, before);
+        db.update_scan("root", &[], &[], &previous, false, false).await.unwrap();
+        assert_eq!(changes().await, before);
+
+        remote.hash = "changed".into();
+        remote.etag = Some(r#""v2""#.into());
+        db.update_scan("root", &[], &[remote], &previous, true, true).await.unwrap();
+        assert_eq!(changes().await - before, 2);
+        let files = db.baselines("root").await.unwrap();
+        let file = &files[0];
+        assert!(!file.local_exists);
+        assert!(file.local_hash.is_none());
+        assert!(file.remote_exists);
+        assert_eq!(file.remote_hash.as_deref(), Some("changed"));
+        assert_eq!(file.base_remote_hash.as_deref(), Some("remote"));
+        assert_eq!(file.sync_state, "UNKNOWN");
+    }
+
+    #[tokio::test]
     async fn ambiguous_legacy_path_keys_stop_sync_without_losing_records() {
         let pool = SqlitePoolOptions::new().max_connections(1)
             .connect_with(SqliteConnectOptions::new().in_memory(true).foreign_keys(false))
@@ -113,7 +157,7 @@ impl Database {
     ) -> AppResult<()> {
         let mut tx = self.pool.begin().await?;
         for path in ignored {
-            sqlx::query("UPDATE sync_files SET sync_state='IGNORED',updated_at=? WHERE root_id=? AND path_key=?")
+            sqlx::query("UPDATE sync_files SET sync_state='IGNORED',updated_at=? WHERE root_id=? AND path_key=? AND sync_state!='IGNORED'")
                 .bind(unix_ms())
                 .bind(root_id)
                 .bind(path_key(path))
@@ -137,32 +181,53 @@ impl Database {
         root_id: &str,
         local: &[LocalEntry],
         remote: &[RemoteEntry],
+        previous: &[BaselineEntry],
         local_complete: bool,
         remote_complete: bool,
     ) -> AppResult<()> {
+        let before = previous.iter().map(|entry| (entry.path_key.as_str(), entry))
+            .collect::<std::collections::HashMap<_, _>>();
+        let local_keys = local.iter().map(|entry| entry.path_key.as_str()).collect::<HashSet<_>>();
+        let remote_paths = remote.iter().map(|entry| (entry.path_key.as_str(), entry.relative_path.as_str()))
+            .collect::<std::collections::HashMap<_, _>>();
         let mut tx = self.pool.begin().await?;
-        if local_complete {
-            sqlx::query("UPDATE sync_files SET local_exists=0 WHERE root_id=? AND local_exists=1").bind(root_id).execute(&mut *tx).await?;
-        }
-        if remote_complete {
-            sqlx::query("UPDATE sync_files SET remote_exists=0 WHERE root_id=? AND remote_exists=1").bind(root_id).execute(&mut *tx).await?;
-        }
         let now = unix_ms();
         for file in local {
+            let path = remote_paths.get(file.path_key.as_str()).copied().unwrap_or(&file.relative_path);
+            if before.get(file.path_key.as_str()).is_some_and(|old| {
+                old.local_exists && old.local_hash.as_deref() == Some(file.hash.as_str())
+                    && old.local_size == file.size && old.local_mtime_ns == file.mtime_ns
+                    && old.relative_path == path
+            }) {
+                continue;
+            }
             sqlx::query("INSERT INTO sync_files(root_id,relative_path,path_key,local_exists,local_hash,local_size,local_mtime_ns,last_observed_at,created_at,updated_at) VALUES(?,?,?,1,?,?,?,?,?,?) ON CONFLICT(root_id,path_key) DO UPDATE SET sync_state=CASE WHEN sync_state='LINE_ENDINGS_EQUIVALENT' AND local_hash IS NOT excluded.local_hash THEN 'UNKNOWN' ELSE sync_state END,relative_path=excluded.relative_path,local_exists=1,local_hash=excluded.local_hash,local_size=excluded.local_size,local_mtime_ns=excluded.local_mtime_ns,last_observed_at=excluded.last_observed_at,updated_at=excluded.updated_at")
-                .bind(root_id).bind(&file.relative_path).bind(&file.path_key).bind(&file.hash).bind(file.size as i64).bind(file.mtime_ns).bind(now).bind(now).bind(now).execute(&mut *tx).await?;
+                .bind(root_id).bind(path).bind(&file.path_key).bind(&file.hash).bind(file.size as i64).bind(file.mtime_ns).bind(now).bind(now).bind(now).execute(&mut *tx).await?;
         }
         for file in remote {
+            if before.get(file.path_key.as_str()).is_some_and(|old| {
+                old.remote_exists && old.remote_hash.as_deref() == Some(file.hash.as_str())
+                    && old.remote_size == file.size && old.remote_mtime_ms == file.modified_at
+                    && old.remote_etag == file.etag && old.relative_path == file.relative_path
+            }) {
+                continue;
+            }
             sqlx::query("INSERT INTO sync_files(root_id,relative_path,path_key,remote_exists,remote_hash,remote_etag,remote_size,remote_mtime_ms,last_observed_at,created_at,updated_at) VALUES(?,?,?,1,?,?,?,?,?,?,?) ON CONFLICT(root_id,path_key) DO UPDATE SET sync_state=CASE WHEN sync_state='LINE_ENDINGS_EQUIVALENT' AND remote_hash IS NOT excluded.remote_hash THEN 'UNKNOWN' ELSE sync_state END,relative_path=excluded.relative_path,remote_exists=1,remote_hash=excluded.remote_hash,remote_etag=excluded.remote_etag,remote_size=excluded.remote_size,remote_mtime_ms=excluded.remote_mtime_ms,last_observed_at=excluded.last_observed_at,updated_at=excluded.updated_at")
                 .bind(root_id).bind(&file.relative_path).bind(&file.path_key).bind(&file.hash).bind(&file.etag).bind(file.size as i64).bind(file.modified_at).bind(now).bind(now).bind(now).execute(&mut *tx).await?;
         }
-        if local_complete {
-            sqlx::query("UPDATE sync_files SET local_hash=NULL,local_size=NULL,local_mtime_ns=NULL,updated_at=? WHERE root_id=? AND local_exists=0 AND local_hash IS NOT NULL")
-                .bind(now).bind(root_id).execute(&mut *tx).await?;
-        }
-        if remote_complete {
-            sqlx::query("UPDATE sync_files SET remote_hash=NULL,remote_etag=NULL,remote_size=NULL,remote_mtime_ms=NULL,updated_at=? WHERE root_id=? AND remote_exists=0 AND remote_hash IS NOT NULL")
-                .bind(now).bind(root_id).execute(&mut *tx).await?;
+        for old in previous {
+            if local_complete && (old.local_exists || old.local_hash.is_some())
+                && !local_keys.contains(old.path_key.as_str())
+            {
+                sqlx::query("UPDATE sync_files SET local_exists=0,local_hash=NULL,local_size=NULL,local_mtime_ns=NULL,updated_at=? WHERE root_id=? AND path_key=?")
+                    .bind(now).bind(root_id).bind(&old.path_key).execute(&mut *tx).await?;
+            }
+            if remote_complete && (old.remote_exists || old.remote_hash.is_some())
+                && !remote_paths.contains_key(old.path_key.as_str())
+            {
+                sqlx::query("UPDATE sync_files SET remote_exists=0,remote_hash=NULL,remote_etag=NULL,remote_size=NULL,remote_mtime_ms=NULL,updated_at=? WHERE root_id=? AND path_key=?")
+                    .bind(now).bind(root_id).bind(&old.path_key).execute(&mut *tx).await?;
+            }
         }
         if local_complete && remote_complete {
             sqlx::query("UPDATE sync_roots SET last_full_scan_at=?,updated_at=? WHERE id=?")

@@ -287,6 +287,18 @@ impl Database {
         Ok(TaskStatus::from_db(&status))
     }
 
+    pub async fn paths_needing_reconciliation(&self, root_id: &str) -> AppResult<HashSet<String>> {
+        let paths: Vec<String> = sqlx::query_scalar(
+            "SELECT relative_path FROM sync_tasks WHERE root_id=? AND status IN ('PENDING','RETRY_WAIT','RUNNING','FAILED','BLOCKED')
+             UNION SELECT relative_path FROM sync_conflicts WHERE root_id=? AND status='UNRESOLVED'",
+        )
+        .bind(root_id)
+        .bind(root_id)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(paths.iter().map(|path| path_key(path)).collect())
+    }
+
     pub async fn reconcile_tasks_for_path(
         &self,
         root_id: &str,
