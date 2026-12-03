@@ -147,11 +147,6 @@ pub fn scan_local_cached_excluding(
     cache: &[crate::domain::BaselineEntry],
     excluded_paths: &HashSet<String>,
 ) -> AppResult<Vec<LocalEntry>> {
-    let root = fs::canonicalize(root)
-        .map_err(|e| AppError::new("LOCAL_ROOT_INVALID", format!("无法访问本地同步目录：{e}")))?;
-    if !root.is_dir() {
-        return Err(AppError::new("LOCAL_ROOT_INVALID", "本地同步路径不是目录"));
-    }
     let rule_engine = RuleEngine::compile(rules)?;
     let cache = cache
         .iter()
@@ -163,6 +158,97 @@ pub fn scan_local_cached_excluding(
         })
         .collect::<std::collections::HashMap<_, _>>();
     let mut entries = Vec::new();
+    walk_local_files(root, &[&rule_engine], excluded_paths, |relative, key, absolute, meta| {
+        let modified = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_nanos().min(i64::MAX as u128) as i64)
+            .unwrap_or_default();
+        let hash = match cache.get(key.as_str()) {
+            Some((old, hash)) if old.local_size == meta.len() && old.local_mtime_ns == modified => {
+                (*hash).to_owned()
+            }
+            _ => hash_file(absolute)?,
+        };
+        entries.push(LocalEntry {
+            relative_path: relative,
+            path_key: key,
+            absolute_path: absolute.to_path_buf(),
+            hash,
+            size: meta.len(),
+            mtime_ns: modified,
+        });
+        Ok(())
+    })?;
+    Ok(entries)
+}
+
+pub async fn preview_local_rule_impact(
+    root: PathBuf,
+    old_rules: Vec<SyncRuleDto>,
+    new_rules: Vec<SyncRuleDto>,
+    excluded_paths: HashSet<String>,
+) -> AppResult<crate::domain::RuleImpactDto> {
+    tokio::task::spawn_blocking(move || {
+        let old = RuleEngine::compile(&old_rules)?;
+        let new = RuleEngine::compile(&new_rules)?;
+        let mut impact = crate::domain::RuleImpactDto {
+            newly_included: Vec::new(),
+            newly_excluded: Vec::new(),
+            unchanged: 0,
+        };
+        walk_local_files(&root, &[&old, &new], &excluded_paths, |path, _, _, _| {
+            match (old.includes(&path), new.includes(&path)) {
+                (false, true) => impact.newly_included.push(path),
+                (true, false) => impact.newly_excluded.push(path),
+                (true, true) => impact.unchanged += 1,
+                (false, false) => {}
+            }
+            Ok(())
+        })?;
+        impact.newly_included.sort();
+        impact.newly_excluded.sort();
+        Ok(impact)
+    })
+    .await
+    .map_err(|error| AppError::new("LOCAL_SCAN_FAILED", format!("规则预览扫描失败：{error}")))?
+}
+
+#[tokio::test]
+async fn rule_impact_counts_added_removed_and_unchanged_paths() {
+    use crate::domain::RuleType::Include;
+    let root = std::env::temp_dir().join(format!("projectsync-rule-impact-{}", uuid::Uuid::new_v4()));
+    tokio::fs::create_dir(&root).await.unwrap();
+    for file in ["old.txt", "new.md", "shared.md", "tracked.md"] {
+        tokio::fs::write(root.join(file), "contents").await.unwrap();
+    }
+    let rule = |pattern: &str| SyncRuleDto {
+        id: None, rule_type: Include, pattern: pattern.into(), priority: 0, enabled: true,
+    };
+    let impact = preview_local_rule_impact(
+        root.clone(),
+        vec![rule("old.txt"), rule("shared.md")],
+        vec![rule("*.md")],
+        HashSet::from([path_key("tracked.md")]),
+    ).await.unwrap();
+    assert_eq!(impact.newly_included, ["new.md"]);
+    assert_eq!(impact.newly_excluded, ["old.txt"]);
+    assert_eq!(impact.unchanged, 1);
+    tokio::fs::remove_dir_all(root).await.unwrap();
+}
+
+fn walk_local_files(
+    root: &Path,
+    engines: &[&RuleEngine],
+    excluded_paths: &HashSet<String>,
+    mut visit: impl FnMut(String, String, &Path, fs::Metadata) -> AppResult<()>,
+) -> AppResult<()> {
+    let root = fs::canonicalize(root)
+        .map_err(|e| AppError::new("LOCAL_ROOT_INVALID", format!("无法访问本地同步目录：{e}")))?;
+    if !root.is_dir() {
+        return Err(AppError::new("LOCAL_ROOT_INVALID", "本地同步路径不是目录"));
+    }
     let mut case_names = std::collections::HashMap::<String, String>::new();
     let mut walker = WalkDir::new(&root)
         .follow_links(false)
@@ -190,8 +276,10 @@ pub fn scan_local_cached_excluding(
                 .map_err(|_| incomplete_local_scan("项目根目录", "扫描结果越过了根目录"))?,
         );
         let file_type = item.file_type();
-        if rule_engine.is_excluded(&relative, file_type.is_dir() || file_type.is_symlink())
-            || !rule_engine.may_include_at_or_below(&relative)
+        if !engines.iter().any(|engine| {
+            !engine.is_excluded(&relative, file_type.is_dir() || file_type.is_symlink())
+                && engine.may_include_at_or_below(&relative)
+        })
             || excluded_paths.contains(&path_key(&relative))
             || (file_type.is_file() && is_generated_conflict_copy(&relative))
         {
@@ -213,7 +301,7 @@ pub fn scan_local_cached_excluding(
             continue;
         }
         let relative = validate_relative_path(&relative)?;
-        if !rule_engine.includes(&relative) {
+        if !engines.iter().any(|engine| engine.includes(&relative)) {
             continue;
         }
         let key = path_key(&relative);
@@ -223,28 +311,9 @@ pub fn scan_local_cached_excluding(
                 format!("本地文件名不区分大小写时发生冲突：{existing} / {relative}"),
             ));
         }
-        let modified = meta
-            .modified()
-            .ok()
-            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-            .map(|d| d.as_nanos().min(i64::MAX as u128) as i64)
-            .unwrap_or_default();
-        let hash = match cache.get(key.as_str()) {
-            Some((old, hash)) if old.local_size == meta.len() && old.local_mtime_ns == modified => {
-                (*hash).to_owned()
-            }
-            _ => hash_file(item.path())?,
-        };
-        entries.push(LocalEntry {
-            relative_path: relative,
-            path_key: key,
-            absolute_path: item.path().to_path_buf(),
-            hash,
-            size: meta.len(),
-            mtime_ns: modified,
-        });
+        visit(relative, key, item.path(), meta)?;
     }
-    Ok(entries)
+    Ok(())
 }
 
 fn relative_scan_path(path: &Path) -> String {

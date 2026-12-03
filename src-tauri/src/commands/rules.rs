@@ -91,24 +91,9 @@ pub async fn preview_rule_impact(
         } else {
             HashSet::new()
         };
-        let old = scan_local_cached_excluding_async(&root.local_path, &old_rules, &[], &git_tracked_paths).await?
-            .into_iter()
-            .map(|entry| entry.relative_path)
-            .collect::<HashSet<_>>();
-        let new = scan_local_cached_excluding_async(&root.local_path, &rules, &[], &git_tracked_paths).await?
-            .into_iter()
-            .map(|entry| entry.relative_path)
-            .collect::<HashSet<_>>();
-        let mut newly_included = new.difference(&old).cloned().collect::<Vec<_>>();
-        let mut newly_excluded = old.difference(&new).cloned().collect::<Vec<_>>();
-        newly_included.sort();
-        newly_excluded.sort();
-        let unchanged = old.intersection(&new).count() as u64;
-        Ok(RuleImpactDto {
-            newly_included,
-            newly_excluded,
-            unchanged,
-        })
+        crate::filesystem::preview_local_rule_impact(
+            root.local_path, old_rules, rules, git_tracked_paths,
+        ).await
     }
     .await)
 }
