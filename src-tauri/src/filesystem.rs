@@ -384,10 +384,12 @@ pub fn is_generated_conflict_copy(relative_path: &str) -> bool {
         && token.chars().all(|value| value.is_ascii_hexdigit())
 }
 
-pub fn move_generated_conflict_copies_to_trash(
+fn move_generated_conflict_copies_to_trash(
     root: &Path,
     data_dir: &Path,
     root_id: &str,
+    rules: &[SyncRuleDto],
+    excluded_paths: &HashSet<String>,
 ) -> AppResult<usize> {
     let root = fs::canonicalize(root).map_err(|error| {
         AppError::new(
@@ -395,34 +397,36 @@ pub fn move_generated_conflict_copies_to_trash(
             format!("无法访问本地同步目录：{error}"),
         )
     })?;
+    let engine = RuleEngine::compile(rules)?;
     let mut moved = 0;
-    for walk in WalkDir::new(&root)
-        .follow_links(false)
-        .sort_by_file_name()
-        .into_iter()
-        .skip(1)
-    {
+    let mut walker = WalkDir::new(&root).follow_links(false).into_iter();
+    while let Some(walk) = walker.next() {
         let entry = walk.map_err(|error| {
             AppError::new(
                 "SCAN_INCOMPLETE",
                 format!("清理冲突副本时扫描目录失败：{error}"),
             )
         })?;
-        if !entry.file_type().is_file() || entry.file_type().is_symlink() {
+        if entry.depth() == 0 {
             continue;
         }
-        let relative = entry
-            .path()
-            .strip_prefix(&root)
-            .map_err(|_| AppError::new("LOCAL_PATH_INVALID", "冲突副本路径越过同步根目录"))?
-            .components()
-            .map(|component| component.as_os_str().to_string_lossy())
-            .collect::<Vec<_>>()
-            .join("/");
-        if relative
-            .split('/')
-            .any(|part| part.eq_ignore_ascii_case(".projectsync"))
+        let relative = relative_scan_path(entry.path().strip_prefix(&root).map_err(|_| {
+            AppError::new("LOCAL_PATH_INVALID", "冲突副本路径越过同步根目录")
+        })?);
+        let kind = entry.file_type();
+        if kind.is_dir() {
+            if engine.is_excluded(&relative, true)
+                || !engine.may_include_at_or_below(&relative)
+                || is_reparse_point(&fs::symlink_metadata(entry.path())?)
+            {
+                walker.skip_current_dir();
+            }
+            continue;
+        }
+        if !kind.is_file()
             || !is_generated_conflict_copy(&relative)
+            || !engine.includes(&relative)
+            || excluded_paths.contains(&path_key(&relative))
         {
             continue;
         }
@@ -437,13 +441,41 @@ pub async fn move_generated_conflict_copies_to_trash_async(
     root: &Path,
     data_dir: &Path,
     root_id: &str,
+    rules: &[SyncRuleDto],
+    excluded_paths: &HashSet<String>,
 ) -> AppResult<usize> {
+    let rules = rules.to_vec();
+    let excluded_paths = excluded_paths.clone();
     let root = root.to_owned();
     let data_dir = data_dir.to_owned();
     let root_id = root_id.to_owned();
-    tokio::task::spawn_blocking(move || move_generated_conflict_copies_to_trash(&root, &data_dir, &root_id))
+    tokio::task::spawn_blocking(move || move_generated_conflict_copies_to_trash(&root, &data_dir, &root_id, &rules, &excluded_paths))
         .await
         .map_err(|error| AppError::new("LOCAL_TRASH_FAILED", format!("历史冲突副本整理失败：{error}")))?
+}
+
+#[test]
+fn conflict_copy_cleanup_respects_project_scope() {
+    let base = std::env::temp_dir().join(format!("projectsync-cleanup-{}", uuid::Uuid::new_v4()));
+    let root = base.join("project");
+    let file = "notes.conflict-device-20261105T162413Z-94db68.md";
+    let kept = [format!("tmp/{file}"), format!("docs/excluded/{file}"), format!("docs/tracked/{file}")];
+    let cleaned = format!("docs/{file}");
+    for path in kept.iter().chain(std::iter::once(&cleaned)) {
+        let target = root.join(path);
+        fs::create_dir_all(target.parent().unwrap()).unwrap();
+        fs::write(target, "contents").unwrap();
+    }
+    let rule = |rule_type, pattern: &str| SyncRuleDto {
+        id: None, rule_type, pattern: pattern.into(), priority: 0, enabled: true,
+    };
+    use crate::domain::RuleType::{Exclude, Include};
+    let rules = [rule(Include, "docs/**"), rule(Exclude, "docs/excluded/**")];
+    let excluded = HashSet::from([path_key(&kept[2])]);
+    assert_eq!(move_generated_conflict_copies_to_trash(&root, &base, "r", &rules, &excluded).unwrap(), 1);
+    assert!(!root.join(cleaned).exists());
+    assert!(kept.iter().all(|path| root.join(path).exists()));
+    fs::remove_dir_all(base).unwrap();
 }
 
 pub fn hash_file(path: &Path) -> AppResult<String> {

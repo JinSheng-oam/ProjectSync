@@ -409,8 +409,10 @@ impl SyncCoordinator {
                 "cancelled stale tasks for generated conflict copies"
             );
         }
-        let cleaned_conflict_copies =
-            move_generated_conflict_copies_to_trash_async(&root.local_path, &self.data_dir, &root.id).await?;
+        let rules = self.db.rules(&root.id).await?;
+        let cleaned_conflict_copies = move_generated_conflict_copies_to_trash_async(
+            &root.local_path, &self.data_dir, &root.id, &rules, &git_tracked_paths,
+        ).await?;
         if cleaned_conflict_copies > 0 {
             tracing::info!(
                 root_id = %root.id,
@@ -419,7 +421,6 @@ impl SyncCoordinator {
             );
         }
         let capabilities = account.capabilities.unwrap_or_else(unsafe_capabilities);
-        let rules = self.db.rules(&root.id).await?;
         let old_baseline = self.db.baselines(&root.id).await?;
         let rule_engine = RuleEngine::compile(&rules)?;
         let ignored = old_baseline
