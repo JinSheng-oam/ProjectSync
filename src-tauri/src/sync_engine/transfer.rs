@@ -24,7 +24,7 @@ impl SyncCoordinator {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => return Err(error.into()),
         }
-        let (account, client) = self.client_for(&root.account_id).await?;
+        let (account, client) = self.bound_client(&root).await?;
         let remote = read_remote_snapshot(&client, &root.remote_path, &path).await?;
         let item = PlannedAction {
             path,

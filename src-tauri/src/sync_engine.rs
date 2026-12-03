@@ -376,6 +376,7 @@ impl SyncCoordinator {
 
     async fn sync_locked(&self, root: &RootRecord, summary: &mut SyncSummaryDto) -> AppResult<()> {
         self.ensure_sync_active(&root.id).await?;
+        let (account, client) = self.bound_client(root).await?;
         let git_tracked_paths = if root.exclude_git_tracked {
             crate::git::tracked_paths_async(&root.local_path).await?
         } else {
@@ -417,8 +418,6 @@ impl SyncCoordinator {
                 "moved generated conflict copies out of the synchronized folder"
             );
         }
-        let (_, client) = self.client_for(&root.account_id).await?;
-        let account = self.db.account(&root.account_id).await?;
         let capabilities = account.capabilities.unwrap_or_else(unsafe_capabilities);
         let rules = self.db.rules(&root.id).await?;
         let old_baseline = self.db.baselines(&root.id).await?;
@@ -471,6 +470,7 @@ impl SyncCoordinator {
         )
         .await?;
         self.ensure_sync_active(&root.id).await?;
+        self.verify_remote_binding(root, &client).await?;
         self.db
             .set_account_status(&root.account_id, "ONLINE")
             .await?;

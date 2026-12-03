@@ -44,7 +44,7 @@ impl SyncCoordinator {
         root_id: &str,
     ) -> AppResult<RemoteCleanupInventory> {
         let root = self.db.root(root_id).await?;
-        let (account, client) = self.client_for(&root.account_id).await?;
+        let (account, client) = self.bound_client(&root).await?;
         let base = normalize_remote_path(&root.remote_path)?;
         let nested = self.nested_cleanup_roots(&root, &base).await?;
         let prefix = format!("{}/", base.trim_end_matches('/'));
@@ -178,7 +178,7 @@ impl SyncCoordinator {
                 "选中的路径属于另一个已绑定的同步项目",
             ));
         }
-        let (account, client) = self.client_for(&root.account_id).await?;
+        let (account, client) = self.bound_client(&root).await?;
         let caps = account.capabilities.unwrap_or_else(unsafe_capabilities);
         let use_lock = !caps.safe_delete;
         if use_lock

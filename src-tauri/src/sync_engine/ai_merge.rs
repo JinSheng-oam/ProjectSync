@@ -126,7 +126,7 @@ impl SyncCoordinator {
                 return Err(AppError::new("AI_MERGE_UNSUPPORTED", "本地版本不是可合并的小型文本文件。"));
             }
             let local_hash = hash_file_async(&target).await?;
-            let (_, client) = self.client_for(&root.account_id).await?;
+            let (_, client) = self.bound_client(&root).await?;
             let remote_path = remote_file_path(&root.remote_path, &path)?;
             let props = client.propfind(&remote_path, 0).await?;
             let remote_size = props.iter().find(|entry| !entry.is_collection).map(|entry| entry.size)
@@ -175,7 +175,7 @@ impl SyncCoordinator {
                 "冲突检测后本地版本发生变化；请重新扫描",
             ));
         }
-        let (_, client) = self.client_for(&root.account_id).await?;
+        let (_, client) = self.bound_client(&root).await?;
         let remote_path = remote_file_path(&root.remote_path, &path)?;
         let properties = client.propfind(&remote_path, 0).await?;
         let property = properties
@@ -480,7 +480,7 @@ impl SyncCoordinator {
             ));
         }
         let root = self.db.root(&root_id).await?;
-        let (account, client) = self.client_for(&root.account_id).await?;
+        let (account, client) = self.bound_client(&root).await?;
         let capabilities = account.capabilities.unwrap_or_else(unsafe_capabilities);
         if !capabilities.safe_update_existing {
             return Err(AppError::new(

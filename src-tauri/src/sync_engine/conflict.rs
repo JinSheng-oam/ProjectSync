@@ -12,7 +12,7 @@ impl SyncCoordinator {
         let (_, path, local_hash, remote_hash, _base_hash, expected_etag) =
             self.db.conflict_record(conflict_id).await?;
         let root = self.db.root(&root_id).await?;
-        let (account, client) = self.client_for(&root.account_id).await?;
+        let (account, client) = self.bound_client(&root).await?;
         let capabilities = account.capabilities.unwrap_or_else(unsafe_capabilities);
         let rules = self.db.rules(&root_id).await?;
         let target = ensure_safe_parent_async(&root.local_path, &path).await?;

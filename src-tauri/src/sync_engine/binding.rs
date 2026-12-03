@@ -1,6 +1,31 @@
 use super::*;
 
 impl SyncCoordinator {
+    pub(super) async fn verify_remote_binding(
+        &self,
+        root: &RootRecord,
+        client: &WebDavClient,
+    ) -> AppResult<()> {
+        let path = format!("{}/.projectsync/root.json", root.remote_path.trim_end_matches('/'));
+        let bytes = client.get_bytes(&path).await.map_err(|error| {
+            if error.code == "DAV_NOT_FOUND" {
+                AppError::new("REMOTE_PROJECT_CHANGED", "远端目录缺少项目标识，请检查挂载和绑定路径")
+            } else {
+                error
+            }
+        })?;
+        verify_manifest_identity(&bytes, &root.remote_project_id)
+    }
+
+    pub(super) async fn bound_client(
+        &self,
+        root: &RootRecord,
+    ) -> AppResult<(crate::domain::AccountRecord, WebDavClient)> {
+        let (account, client) = self.client_for(&root.account_id).await?;
+        self.verify_remote_binding(root, &client).await?;
+        Ok((account, client))
+    }
+
     pub async fn create_root(
         &self,
         name: String,
@@ -247,6 +272,24 @@ impl SyncCoordinator {
         );
         Ok(preview_from_plan(&root_id, plan))
     }
+}
+
+fn verify_manifest_identity(bytes: &[u8], expected: &str) -> AppResult<()> {
+    if parse_manifest(bytes)?.remote_project_id != expected {
+        return Err(AppError::new(
+            "REMOTE_PROJECT_CHANGED",
+            "远端目录的项目标识已变化，请检查挂载和绑定路径",
+        ));
+    }
+    Ok(())
+}
+
+#[test]
+fn binding_requires_a_matching_manifest() {
+    let valid = br#"{"schema_version":1,"remote_project_id":"original"}"#;
+    verify_manifest_identity(valid, "original").unwrap();
+    assert_eq!(verify_manifest_identity(valid, "other").unwrap_err().code, "REMOTE_PROJECT_CHANGED");
+    assert!(verify_manifest_identity(b"{}", "original").is_err());
 }
 
 fn parse_manifest(bytes: &[u8]) -> AppResult<RootManifest> {
