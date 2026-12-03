@@ -690,7 +690,7 @@ fn atomic_commit(staging: &Path, target: &Path, replace: bool) -> AppResult<()> 
     }
 }
 
-fn is_reparse_point(metadata: &fs::Metadata) -> bool {
+pub(crate) fn is_reparse_point(metadata: &fs::Metadata) -> bool {
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;

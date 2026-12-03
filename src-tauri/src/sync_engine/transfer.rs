@@ -7,6 +7,44 @@ fn ensure_task_not_cancelled(cancellation: Option<&CancellationToken>) -> AppRes
     Ok(())
 }
 
+async fn confirm_local_absence(root: &Path, relative_path: &str) -> AppResult<()> {
+    let relative = validate_relative_path(relative_path)?;
+    let mut path = root.to_owned();
+    let root_meta = tokio::fs::symlink_metadata(&path).await?;
+    if !root_meta.is_dir() || crate::filesystem::is_reparse_point(&root_meta) {
+        return Err(AppError::retryable("LOCAL_PATH_INVALID", "本地同步目录已变化，已保留远端文件"));
+    }
+
+    let mut components = relative.split('/').peekable();
+    while let Some(component) = components.next() {
+        path.push(component);
+        match tokio::fs::symlink_metadata(&path).await {
+            Ok(meta) if components.peek().is_some()
+                && meta.is_dir()
+                && !meta.file_type().is_symlink()
+                && !crate::filesystem::is_reparse_point(&meta) => {}
+            Ok(_) => return Err(AppError::retryable(
+                "LOCAL_FILE_CHANGED",
+                "本地路径已恢复或发生变化，已保留远端文件",
+            )),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn remote_recycle_rechecks_the_local_path() {
+    let root = std::env::temp_dir().join(format!("projectsync-local-absence-{}", uuid::Uuid::new_v4()));
+    tokio::fs::create_dir(&root).await.unwrap();
+    confirm_local_absence(&root, "restored/file.md").await.unwrap();
+    tokio::fs::create_dir(root.join("restored")).await.unwrap();
+    tokio::fs::write(root.join("restored/file.md"), "restored").await.unwrap();
+    assert_eq!(confirm_local_absence(&root, "restored/file.md").await.unwrap_err().code, "LOCAL_FILE_CHANGED");
+    tokio::fs::remove_dir_all(root).await.unwrap();
+}
+
 impl SyncCoordinator {
     pub async fn handle_retained_remote_file(&self, task_id: &str, restore: bool) -> AppResult<()> {
         let (root_id, _) = self.db.remote_trash_task(task_id).await?;
@@ -444,6 +482,7 @@ impl SyncCoordinator {
                     item.path.replace('/', "_")
                 );
                 ensure_remote_parent(client, &trash).await?;
+                confirm_local_absence(&root.local_path, &item.path).await?;
                 ensure_task_not_cancelled(cancellation)?;
                 client
                     .move_resource(&destination, &trash, false, Some(etag))
