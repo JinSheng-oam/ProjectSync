@@ -155,6 +155,11 @@ export interface SyncFileItemDto {
   blake3Hash: string;
 }
 
+export interface SyncFilePageDto {
+  items: SyncFileItemDto[];
+  total: number;
+}
+
 export interface InitialSyncPreviewDto {
   rootId: string;
   uploadsCount: number;

@@ -105,6 +105,8 @@ pub async fn preview_rule_impact(
 pub async fn list_files(
     state: State<'_, AppState>,
     root_id: String,
-) -> ApiResult<Vec<SyncFileItemDto>> {
-    api(state.db.files(&root_id).await)
+    limit: Option<u32>,
+    offset: Option<u32>,
+) -> ApiResult<SyncFilePageDto> {
+    api(state.db.files(&root_id, limit.unwrap_or(100), offset.unwrap_or(0)).await)
 }

@@ -6,7 +6,7 @@ import type {
   ConflictResolution,
   TaskDto,
   HistoryItemDto,
-  SyncFileItemDto,
+  SyncFilePageDto,
   InitialSyncPreviewDto,
   WebDavCapabilities,
   CreateWebDavAccountInput,
@@ -197,12 +197,13 @@ export const api = {
     return mockEngine.replaceSyncRules(rootId, newRules);
   },
 
-  async getFiles(rootId: string): Promise<SyncFileItemDto[]> {
+  async getFiles(rootId: string, limit = 100, offset = 0): Promise<SyncFilePageDto> {
     if (isTauriEnv) {
       const { invoke } = await import('@tauri-apps/api/core');
-      return invoke('list_files', { rootId });
+      return invoke('list_files', { rootId, limit, offset });
     }
-    return mockEngine.getFiles(rootId);
+    const files = await mockEngine.getFiles(rootId);
+    return { items: files.slice(offset, offset + limit), total: files.length };
   },
 
   async getPendingTasks(): Promise<TaskDto[]> {

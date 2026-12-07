@@ -5,6 +5,31 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    async fn file_pages_are_sorted_and_count_only_visible_entries() {
+        let pool = SqlitePoolOptions::new().max_connections(1)
+            .connect_with(SqliteConnectOptions::new().in_memory(true).foreign_keys(false))
+            .await.unwrap();
+        sqlx::migrate!("./migrations").run(&pool).await.unwrap();
+        let db = Database { pool, path: PathBuf::new() };
+        for (root, path, exists, state) in [
+            ("r", "c.md", 1, "UNKNOWN"), ("r", "a.md", 1, "UNKNOWN"),
+            ("r", "b.md", 0, "IGNORED"), ("r", "gone.md", 0, "UNKNOWN"),
+            ("other", "x.md", 1, "UNKNOWN"),
+        ] {
+            sqlx::query("INSERT INTO sync_files(root_id,relative_path,path_key,local_exists,sync_state,created_at,updated_at) VALUES(?,?,?,?,?,1,1)")
+                .bind(root).bind(path).bind(path).bind(exists).bind(state).execute(&db.pool).await.unwrap();
+        }
+        let first = db.files("r", 2, 0).await.unwrap();
+        assert_eq!(first.total, 3);
+        assert_eq!(first.items.iter().map(|item| item.relative_path.as_str()).collect::<Vec<_>>(), ["a.md", "b.md"]);
+        assert_eq!(first.items[1].status, "IGNORED");
+        let next = db.files("r", 2, 2).await.unwrap();
+        assert_eq!(next.total, 3);
+        assert_eq!(next.items[0].relative_path, "c.md");
+        assert!(db.files("r", 2, 4).await.unwrap().items.is_empty());
+    }
+
+    #[tokio::test]
     async fn identical_scans_do_not_rewrite_files_and_partial_scans_keep_unseen_entries() {
         let pool = SqlitePoolOptions::new().max_connections(1)
             .connect_with(SqliteConnectOptions::new().in_memory(true).foreign_keys(false))
@@ -271,9 +296,14 @@ impl Database {
         Ok(())
     }
 
-    pub async fn files(&self, root_id: &str) -> AppResult<Vec<SyncFileItemDto>> {
-        let rows = sqlx::query("SELECT * FROM sync_files WHERE root_id=? AND (local_exists=1 OR remote_exists=1 OR sync_state='IGNORED') ORDER BY relative_path").bind(root_id).fetch_all(&self.pool).await?;
-        Ok(rows
+    pub async fn files(&self, root_id: &str, limit: u32, offset: u32) -> AppResult<SyncFilePageDto> {
+        let mut tx = self.pool.begin().await?;
+        let total: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM sync_files WHERE root_id=? AND (local_exists=1 OR remote_exists=1 OR sync_state='IGNORED')")
+            .bind(root_id).fetch_one(&mut *tx).await?;
+        let rows = sqlx::query("SELECT relative_path,local_exists,remote_exists,local_hash,remote_hash,sync_state,local_size,remote_size,local_mtime_ns,remote_mtime_ms FROM sync_files WHERE root_id=? AND (local_exists=1 OR remote_exists=1 OR sync_state='IGNORED') ORDER BY relative_path LIMIT ? OFFSET ?")
+            .bind(root_id).bind(limit.clamp(1, 500) as i64).bind(offset as i64).fetch_all(&mut *tx).await?;
+        tx.commit().await?;
+        let items = rows
             .iter()
             .map(|r| {
                 let local_exists = r.get::<i64, _>("local_exists") != 0;
@@ -315,7 +345,8 @@ impl Database {
                     blake3_hash: local_hash.or(remote_hash).unwrap_or_default(),
                 }
             })
-            .collect())
+            .collect();
+        Ok(SyncFilePageDto { items, total: total.max(0) as u64 })
     }
 
     pub async fn mark_line_endings_equivalent(&self, root_id: &str, path: &str) -> AppResult<()> {

@@ -10,7 +10,7 @@ use crate::{
     credentials::CredentialStore,
     domain::{
         api, AiMergePreviewDto, ApiResult, AppSettingsDto, ConflictResolution, HistoryItemDto,
-        InitialSyncPreviewDto, RuleImpactDto, SyncFileItemDto, SyncRootDto, SyncRuleDto,
+        InitialSyncPreviewDto, RuleImpactDto, SyncFilePageDto, SyncRootDto, SyncRuleDto,
         SyncStatusDto, SyncSummaryDto, TaskDto, WebDavAccountDto, WebDavAccountInput,
         WebDavCapabilities,
     },

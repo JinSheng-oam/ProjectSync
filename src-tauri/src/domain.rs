@@ -341,6 +341,13 @@ pub struct SyncFileItemDto {
     pub blake3_hash: String,
 }
 
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncFilePageDto {
+    pub items: Vec<SyncFileItemDto>,
+    pub total: u64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct InitialSyncPreviewDto {

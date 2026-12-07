@@ -43,6 +43,8 @@ interface ProjectDetailViewProps {
   onRefresh: () => void;
 }
 
+const FILES_PAGE_SIZE = 100;
+
 export function ProjectDetailView({
   rootId,
   roots,
@@ -66,6 +68,9 @@ export function ProjectDetailView({
 
   // Files state
   const [files, setFiles] = useState<SyncFileItemDto[]>([]);
+  const [filePage, setFilePage] = useState(0);
+  const [filesTotal, setFilesTotal] = useState(0);
+  const [filesLoading, setFilesLoading] = useState(false);
 
   // History state
   const [historyList, setHistoryList] = useState<HistoryItemDto[]>([]);
@@ -99,6 +104,8 @@ export function ProjectDetailView({
     setRuleImpact(null);
     setRuleError('');
     setFiles([]);
+    setFilePage(0);
+    setFilesTotal(0);
     setHistoryList([]);
     setFilesError('');
     setHistoryError('');
@@ -113,9 +120,6 @@ export function ProjectDetailView({
       .catch((error: unknown) => {
         if (!cancelled) setRuleError(`无法加载规则：${getErrorMessage(error, '请重试')}`);
       });
-    api.getFiles(root.id)
-      .then((items) => { if (!cancelled) setFiles(items); })
-      .catch((error: unknown) => { if (!cancelled) setFilesError(getErrorMessage(error, '无法加载文件')); });
     api.querySyncHistory('', 50, root.id)
       .then((items) => { if (!cancelled) setHistoryList(items); })
       .catch((error: unknown) => { if (!cancelled) setHistoryError(getErrorMessage(error, '无法加载同步记录')); });
@@ -123,6 +127,24 @@ export function ProjectDetailView({
       cancelled = true;
     };
   }, [rootId]);
+
+  useEffect(() => {
+    if (!root || activeTab !== 'files') return;
+    let cancelled = false;
+    setFilesLoading(true);
+    setFilesError('');
+    api.getFiles(rootId, FILES_PAGE_SIZE, filePage * FILES_PAGE_SIZE)
+      .then((page) => {
+        if (cancelled) return;
+        const lastPage = Math.max(0, Math.ceil(page.total / FILES_PAGE_SIZE) - 1);
+        if (filePage > lastPage) { setFilePage(lastPage); return; }
+        setFiles(page.items);
+        setFilesTotal(page.total);
+      })
+      .catch((error: unknown) => { if (!cancelled) setFilesError(getErrorMessage(error, '无法加载文件')); })
+      .finally(() => { if (!cancelled) setFilesLoading(false); });
+    return () => { cancelled = true; };
+  }, [rootId, activeTab, filePage, root?.lastSyncAt]);
 
   if (!root) {
     return (
@@ -504,7 +526,7 @@ export function ProjectDetailView({
             <span className="text-slate-500 dark:text-slate-400">
               共{' '}
               <span className="font-mono text-slate-800 dark:text-slate-200 font-medium">
-                {files.length}
+                {filesTotal}
               </span>{' '}
               个文件
             </span>
@@ -521,8 +543,8 @@ export function ProjectDetailView({
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-100 dark:divide-slate-700/60">
-              {files.map((file, idx) => (
-                <tr key={idx} className="hover:bg-slate-50 dark:hover:bg-slate-800/50">
+              {files.map((file) => (
+                <tr key={file.relativePath} className="hover:bg-slate-50 dark:hover:bg-slate-800/50">
                   <td className="py-2 px-3 text-slate-900 dark:text-slate-100 font-medium">
                     {file.relativePath}
                   </td>
@@ -552,6 +574,15 @@ export function ProjectDetailView({
               ))}
             </tbody>
           </table>
+          {filesLoading && <p className="p-3 text-xs text-slate-500">正在加载文件…</p>}
+          {!filesLoading && !filesError && files.length === 0 && <p className="p-3 text-xs text-slate-500">暂无文件</p>}
+          <div className="flex items-center justify-between gap-3 border-t border-slate-200 px-3 py-2 text-xs dark:border-slate-800">
+            <span className="text-slate-500">第 {filePage + 1} / {Math.max(1, Math.ceil(filesTotal / FILES_PAGE_SIZE))} 页</span>
+            <div className="flex gap-2">
+              <Button variant="secondary" size="sm" disabled={filesLoading || filePage === 0} onClick={() => setFilePage((page) => Math.max(0, page - 1))}>上一页</Button>
+              <Button variant="secondary" size="sm" disabled={filesLoading || (filePage + 1) * FILES_PAGE_SIZE >= filesTotal} onClick={() => setFilePage((page) => page + 1)}>下一页</Button>
+            </div>
+          </div>
         </div>
       )}
 
