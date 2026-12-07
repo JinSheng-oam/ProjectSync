@@ -9,6 +9,45 @@ pub(super) async fn ensure_remote_parent(client: &WebDavClient, path: &str) -> A
     client.ensure_collection(parent).await
 }
 
+/// Directory checks are shared only within one sync pass. A conflict response
+/// invalidates the cache so a removed or replaced directory is rechecked.
+#[derive(Default)]
+pub(super) struct ParentDirectoryCache {
+    verified: AsyncMutex<HashSet<String>>,
+}
+
+impl ParentDirectoryCache {
+    pub(super) async fn ensure(&self, client: &WebDavClient, path: &str, cancellation: Option<&CancellationToken>) -> AppResult<()> {
+        let parent = normalize_remote_path(&remote_parent_path(path))?;
+        let mut verified = if let Some(cancellation) = cancellation {
+            tokio::select! {
+                biased;
+                _ = cancellation.cancelled() => return Err(AppError::new("TASK_CANCELLED", "用户已取消当前文件传输")),
+                guard = self.verified.lock() => guard,
+            }
+        } else {
+            self.verified.lock().await
+        };
+        let mut current = String::new();
+        for segment in parent.split('/').filter(|segment| !segment.is_empty()) {
+            if cancellation.is_some_and(CancellationToken::is_cancelled) {
+                return Err(AppError::new("TASK_CANCELLED", "用户已取消当前文件传输"));
+            }
+            current.push('/');
+            current.push_str(segment);
+            if !verified.contains(&current) {
+                client.mkcol(&current).await?;
+                verified.insert(current.clone());
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) async fn invalidate(&self) {
+        self.verified.lock().await.clear();
+    }
+}
+
 pub(super) async fn put_remote_create_only(
     client: &WebDavClient,
     source: &Path,
@@ -486,6 +525,26 @@ async fn digest_verification_avoids_get_only_for_a_matching_server_digest() {
     assert!(scan_remote(&client, "/", &[include_parallel], &[], &HashSet::new(), true, None).await.unwrap().is_empty());
     let concurrency: serde_json::Value = serde_json::from_slice(&client.get_bytes("/_parallel_counts").await.unwrap()).unwrap();
     assert!((2..=4).contains(&concurrency["maximum"].as_u64().unwrap()));
+
+    let parents = ParentDirectoryCache::default();
+    let item = PlannedAction {
+        path: "fresh/a.txt".into(), action: SyncAction::UploadNew, conflict: None,
+        local: Some(LocalEntry {
+            relative_path: "fresh/a.txt".into(), path_key: "fresh/a.txt".into(),
+            absolute_path: original.0.clone(), hash: original_hash.clone(), size: b"original remote".len() as u64,
+            mtime_ns: 0,
+        }),
+        remote: None, expected_remote_etag: None, reason: String::new(),
+    };
+    let progress: TransferProgress = Arc::new(|_| {});
+    super::transfer::upload_with_parent_retry(&client, Some(&parents), "/fresh/a.txt", &item, &probed, progress.clone(), None).await.unwrap();
+    let before = client.traffic_snapshot();
+    super::transfer::upload_with_parent_retry(&client, Some(&parents), "/fresh/b.txt", &item, &probed, progress.clone(), None).await.unwrap();
+    assert_eq!(client.traffic_snapshot().requests, before.requests + 1);
+    assert_eq!(super::transfer::upload_with_parent_retry(&client, Some(&parents), "/fresh/a.txt", &item, &probed, progress.clone(), None).await.unwrap_err().code, "DAV_PRECONDITION_FAILED");
+    client.delete("/fresh", None).await.unwrap();
+    super::transfer::upload_with_parent_retry(&client, Some(&parents), "/fresh/c.txt", &item, &probed, progress, None).await.unwrap();
+    assert_eq!(client.get_bytes("/fresh/c.txt").await.unwrap(), b"original remote");
 
     for path in ["/rollback", "/rollback-race"] {
         let before = client.traffic_snapshot();

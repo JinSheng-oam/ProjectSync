@@ -49,6 +49,46 @@ pub(super) fn confirm_download_version(remote: &RemoteEntry, current: &crate::we
     Ok(())
 }
 
+pub(super) async fn upload_with_parent_retry(
+    client: &WebDavClient,
+    parent_cache: Option<&ParentDirectoryCache>,
+    destination: &str,
+    item: &PlannedAction,
+    capabilities: &WebDavCapabilities,
+    progress: TransferProgress,
+    cancellation: Option<&CancellationToken>,
+) -> AppResult<()> {
+    let local = item.local.as_ref().ok_or_else(|| AppError::new("LOCAL_FILE_CHANGED", "上传源文件已不存在"))?;
+    for attempt in 0..2 {
+        ensure_task_not_cancelled(cancellation)?;
+        if let Some(cache) = parent_cache {
+            cache.ensure(client, destination, cancellation).await?;
+        } else {
+            ensure_remote_parent(client, destination).await?;
+        }
+        ensure_task_not_cancelled(cancellation)?;
+        let result = if item.action == SyncAction::UploadNew {
+            put_remote_create_only(client, &local.absolute_path, destination, capabilities, Some(progress.clone())).await
+        } else {
+            let remote = item.remote.as_ref().ok_or_else(|| AppError::new("DAV_NOT_FOUND", "待更新的远端文件不存在"))?;
+            put_remote_update(client, &local.absolute_path, destination,
+                item.expected_remote_etag.as_deref().or(remote.etag.as_deref()),
+                &remote.hash, capabilities, Some(progress.clone())).await
+        };
+        if attempt == 0 && result.as_ref().is_err_and(|error| matches!(error.code.as_str(), "DAV_CONFLICT" | "DAV_NOT_FOUND")) {
+            if let Some(cache) = parent_cache {
+                cache.invalidate().await;
+                if hash_file_async(&local.absolute_path).await? != local.hash {
+                    return Err(AppError::retryable("LOCAL_FILE_CHANGED", "重新检查远端目录时本地文件发生变化"));
+                }
+                continue;
+            }
+        }
+        return result;
+    }
+    unreachable!("at most one parent-directory retry")
+}
+
 async fn confirm_local_absence(root: &Path, relative_path: &str) -> AppResult<()> {
     let relative = validate_relative_path(relative_path)?;
     let mut path = root.to_owned();
@@ -132,7 +172,7 @@ impl SyncCoordinator {
         };
         let id = uuid::Uuid::new_v4().to_string();
         let caps = account.capabilities.unwrap_or_else(unsafe_capabilities);
-        let bytes = match self.execute_item(&root, &client, &caps, &item, &id, None, None).await {
+        let bytes = match self.execute_item(&root, &client, &caps, &item, &id, None, None, None).await {
             Ok(bytes) => bytes,
             Err(error) => {
                 let _ = tokio::fs::remove_file(target.with_file_name(format!(".projectsync-{id}.stage"))).await;
@@ -157,6 +197,7 @@ impl SyncCoordinator {
         task_id: &str,
         total: u64,
         cached_content: Option<Arc<Vec<u8>>>,
+        parent_cache: Option<&ParentDirectoryCache>,
     ) -> AppResult<(u64, u64, u64, u64)> {
         self.ensure_sync_active(&root.id).await?;
         let cancellation = Arc::new(ActiveTaskCancellation {
@@ -186,7 +227,7 @@ impl SyncCoordinator {
         // Do not drop a whole transfer future on cancellation: a remote PUT, local
         // rename or trash copy may already have committed. The individual steps
         // below honour cancellation before writes and during staged downloads.
-        let result = self.execute_item(root, client, capabilities, item, task_id, Some(&cancellation.token), cached_content).await;
+        let result = self.execute_item(root, client, capabilities, item, task_id, Some(&cancellation.token), cached_content, parent_cache).await;
         if let Ok(mut tasks) = self.task_cancellations.lock() {
             tasks.remove(task_id);
         }
@@ -326,6 +367,7 @@ impl SyncCoordinator {
         task_id: &str,
         cancellation: Option<&CancellationToken>,
         cached_content: Option<Arc<Vec<u8>>>,
+        parent_cache: Option<&ParentDirectoryCache>,
     ) -> AppResult<u64> {
         ensure_task_not_cancelled(cancellation)?;
         let destination = remote_file_path(&root.remote_path, &item.path)?;
@@ -342,37 +384,9 @@ impl SyncCoordinator {
                     ));
                 }
                 ensure_task_not_cancelled(cancellation)?;
-                ensure_remote_parent(client, &destination).await?;
-                ensure_task_not_cancelled(cancellation)?;
                 let progress =
                     self.transfer_progress(&root.id, task_id, &item.path, item.action, local.size);
-                if item.action == SyncAction::UploadNew {
-                    put_remote_create_only(
-                        client,
-                        &local.absolute_path,
-                        &destination,
-                        capabilities,
-                        Some(progress),
-                    )
-                    .await?;
-                } else {
-                    let remote = item
-                        .remote
-                        .as_ref()
-                        .ok_or_else(|| AppError::new("DAV_NOT_FOUND", "待更新的远端文件不存在"))?;
-                    put_remote_update(
-                        client,
-                        &local.absolute_path,
-                        &destination,
-                        item.expected_remote_etag
-                            .as_deref()
-                            .or(remote.etag.as_deref()),
-                        &remote.hash,
-                        capabilities,
-                        Some(progress),
-                    )
-                    .await?;
-                }
+                upload_with_parent_retry(client, parent_cache, &destination, item, capabilities, progress, cancellation).await?;
                 let observed =
                     verify_remote_hash(client, &destination, &local.hash, &local.absolute_path, capabilities).await?;
                 if hash_file_async(&local.absolute_path).await? != local.hash {

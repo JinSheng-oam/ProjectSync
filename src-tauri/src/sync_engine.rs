@@ -12,7 +12,7 @@ pub(crate) use cleanup::{CleanupSelection, RemoteCleanupInventory, RemoteCleanup
 use plan::{build_plan, preview_from_plan};
 use remote_files::{
     ensure_remote_parent, put_remote_create_only, put_remote_update, read_remote_snapshot, rollback_remote_merge,
-    verify_remote_hash,
+    verify_remote_hash, ParentDirectoryCache,
 };
 use scan::{line_ending_equivalent_paths, scan_remote, ScanContentCache};
 
@@ -503,6 +503,7 @@ impl SyncCoordinator {
         let mut transfer_jobs = Vec::new();
         let mut local_recycle = Vec::new();
         let mut pending_downloads = Vec::new();
+        let parent_cache = ParentDirectoryCache::default();
         let cancellation = self.cancellation_for(&root.id)?;
         for item in plan {
             // Unchanged entries require no database or filesystem mutation.
@@ -748,6 +749,7 @@ impl SyncCoordinator {
                                 &task,
                                 total,
                                 None,
+                                None,
                             )
                             .await?;
                         summary.uploaded += uploaded;
@@ -767,9 +769,10 @@ impl SyncCoordinator {
                 let cached_content = if matches!(item.action, SyncAction::DownloadNew | SyncAction::DownloadUpdate) {
                     item.remote.as_ref().and_then(|remote| scan_content.take(remote))
                 } else { None };
+                let parent_cache = &parent_cache;
                 async move {
                     let download = PendingDownload::from_plan(&item);
-                    let result = self.execute_planned_task(root, &client, &capabilities, &item, &task, total, cached_content).await;
+                    let result = self.execute_planned_task(root, &client, &capabilities, &item, &task, total, cached_content, Some(parent_cache)).await;
                     (download, result)
                 }
             })
@@ -812,7 +815,7 @@ impl SyncCoordinator {
                 .await?;
             if ready {
                 let (_, _, failed, blocked) = self
-                    .execute_planned_task(&root, &client, &capabilities, &item, &task, total, None)
+                    .execute_planned_task(&root, &client, &capabilities, &item, &task, total, None, None)
                     .await?;
                 summary.failed += failed;
                 summary.blocked += blocked;
