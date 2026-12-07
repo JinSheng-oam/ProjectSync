@@ -105,6 +105,25 @@ fn parse_ai_merge_response(response: &str) -> (String, Option<String>) {
     (merged_content, fallback_suggestion)
 }
 
+pub(super) async fn read_ai_remote_source(
+    client: &WebDavClient,
+    path: &str,
+    expected_etag: Option<&str>,
+    expected_hash: &str,
+) -> AppResult<Vec<u8>> {
+    let (bytes, etag) = client.get_bytes_limited(path, AI_MERGE_SOURCE_LIMIT as usize).await
+        .map_err(|error| if error.code == "DAV_FILE_TOO_LARGE" {
+            AppError::new("AI_MERGE_TOO_LARGE", "远端文本超过 64 KiB，无法安全发送给 AI 合并")
+        } else { error })?;
+    if expected_etag.zip(etag.as_deref()).is_some_and(|(expected, received)| expected != received) {
+        return Err(AppError::retryable("DAV_PRECONDITION_FAILED", "读取远端冲突版本时文件已变化；请重新扫描"));
+    }
+    if blake3::hash(&bytes).to_hex().as_str() != expected_hash {
+        return Err(AppError::retryable("HASH_MISMATCH", "读取远端冲突版本后内容发生变化；请重新扫描"));
+    }
+    Ok(bytes)
+}
+
 impl SyncCoordinator {
     pub async fn regenerate_ai_merge(&self, conflict_id: &str) -> AppResult<AiMergePreviewDto> {
         let (root_id, _, _, _, _, _) = self.db.conflict_record(conflict_id).await?;
@@ -194,33 +213,7 @@ impl SyncCoordinator {
                 "冲突检测后远端版本发生变化；请重新扫描",
             ));
         }
-        let remote_stage = self
-            .data_dir
-            .join("staging")
-            .join(format!("ai-merge-source-{}.bin", uuid::Uuid::new_v4()));
-        if let Some(parent) = remote_stage.parent() {
-            tokio::fs::create_dir_all(parent).await?;
-        }
-        let remote_read = async {
-            let size = client.get_to_file(&remote_path, &remote_stage).await?;
-            if size > AI_MERGE_SOURCE_LIMIT {
-                return Err(AppError::new(
-                    "AI_MERGE_TOO_LARGE",
-                    "远端文本超过 64 KiB，无法安全发送给 AI 合并",
-                ));
-            }
-            let hash = hash_file_async(&remote_stage).await?;
-            if hash != remote_hash {
-                return Err(AppError::retryable(
-                    "HASH_MISMATCH",
-                    "读取远端冲突版本后内容发生变化；请重新扫描",
-                ));
-            }
-            Ok::<_, AppError>(tokio::fs::read(&remote_stage).await?)
-        }
-        .await;
-        let _ = tokio::fs::remove_file(&remote_stage).await;
-        let remote_bytes = remote_read?;
+        let remote_bytes = read_ai_remote_source(&client, &remote_path, expected_etag.as_deref(), &remote_hash).await?;
         let local_bytes = tokio::fs::read(&target).await?;
         if local_bytes.len() as u64 > AI_MERGE_SOURCE_LIMIT
             || blake3::hash(&local_bytes).to_hex().as_str() != local_hash

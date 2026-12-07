@@ -533,6 +533,14 @@ async fn digest_verification_avoids_get_only_for_a_matching_server_digest() {
     let merged_hash = blake3::hash(b"merged result").to_hex().to_string();
 
     client.put_file(&original.0, "/cached.txt", PutCondition::CreateOnly).await.unwrap();
+    let original_properties = client.propfind("/cached.txt", 0).await.unwrap();
+    let original_etag = original_properties[0].etag.as_deref();
+    let source = super::ai_merge::read_ai_remote_source(&client, "/cached.txt", original_etag, &original_hash).await.unwrap();
+    assert_eq!(source, b"original remote");
+    assert_eq!(super::ai_merge::read_ai_remote_source(&client, "/cached.txt", Some("\"other-version\""), &original_hash).await.unwrap_err().code, "DAV_PRECONDITION_FAILED");
+    assert_eq!(super::ai_merge::read_ai_remote_source(&client, "/cached.txt", original_etag, "wrong-hash").await.unwrap_err().code, "HASH_MISMATCH");
+    assert_eq!(super::ai_merge::read_ai_remote_source(&client, "/good", None, &expected).await.unwrap_err().code, "AI_MERGE_TOO_LARGE");
+    assert_eq!(super::ai_merge::read_ai_remote_source(&client, "/chunked", None, &expected).await.unwrap_err().code, "AI_MERGE_TOO_LARGE");
     let cache = ScanContentCache::default();
     let include_cached = SyncRuleDto {
         id: None, rule_type: crate::domain::RuleType::Include, pattern: "cached.txt".into(),
