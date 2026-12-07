@@ -1,6 +1,6 @@
 [package]
 name = "projectsync"
-version = "1.0.1"
+version = "1.1.0"
 description = "ProjectSync desktop application"
 authors = ["ProjectSync"]
 edition = "2021"
