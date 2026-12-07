@@ -390,6 +390,11 @@ async fn digest_verification_avoids_get_only_for_a_matching_server_digest() {
     })).await.unwrap().unwrap();
     let mut client = WebDavClient::new(&format!("http://127.0.0.1:{port}/"), "test", String::new(), true).unwrap();
     client.disable_proxy_for_test();
+    let before = client.traffic_snapshot();
+    let response = client.clone().get_bytes("/_counts").await.unwrap();
+    let after = client.traffic_snapshot();
+    assert_eq!(after.requests, before.requests + 1);
+    assert_eq!(after.received_body_bytes, before.received_body_bytes + response.len() as u64);
     let include = SyncRuleDto {
         id: None, rule_type: crate::domain::RuleType::Include, pattern: "*.md".into(),
         priority: 0, enabled: true,
@@ -451,7 +456,11 @@ async fn digest_verification_avoids_get_only_for_a_matching_server_digest() {
     let original_hash = blake3::hash(b"original remote").to_hex().to_string();
     let merged_hash = blake3::hash(b"merged result").to_hex().to_string();
     for path in ["/rollback", "/rollback-race"] {
+        let before = client.traffic_snapshot();
         client.put_file(&original.0, path, PutCondition::CreateOnly).await.unwrap();
+        let after = client.traffic_snapshot();
+        assert_eq!(after.requests, before.requests + 1);
+        assert_eq!(after.sent_file_bytes, before.sent_file_bytes + b"original remote".len() as u64);
         let before = read_remote_entry(&client, path).await.unwrap();
         put_remote_update(&client, &merged.0, path, before.etag.as_deref(), &original_hash, &probed, None).await.unwrap();
         let written = verify_remote_hash(&client, path, &merged_hash, &merged.0, &probed).await.unwrap();

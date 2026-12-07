@@ -15,7 +15,7 @@ use reqwest::{
     Method, Response, StatusCode,
 };
 use serde::Serialize;
-use std::{path::Path, str::FromStr, sync::Arc};
+use std::{path::Path, str::FromStr, sync::{Arc, atomic::{AtomicU64, Ordering}}};
 use tokio::{fs::File, io::AsyncWriteExt};
 use tokio_util::{io::ReaderStream, sync::CancellationToken};
 use url::Url;
@@ -40,12 +40,27 @@ pub(crate) struct ReprDigest {
     pub size: Option<u64>,
 }
 
+#[derive(Default)]
+struct DavTraffic {
+    requests: AtomicU64,
+    received_body_bytes: AtomicU64,
+    sent_file_bytes: AtomicU64,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct DavTrafficSnapshot {
+    pub requests: u64,
+    pub received_body_bytes: u64,
+    pub sent_file_bytes: u64,
+}
+
 #[derive(Clone)]
 pub struct WebDavClient {
     base_url: Url,
     username: String,
     password: Zeroizing<String>,
     client: reqwest::Client,
+    traffic: Arc<DavTraffic>,
 }
 
 impl WebDavClient {
@@ -74,7 +89,16 @@ impl WebDavClient {
             username: username.to_owned(),
             password,
             client,
+            traffic: Arc::new(DavTraffic::default()),
         })
+    }
+
+    pub(crate) fn traffic_snapshot(&self) -> DavTrafficSnapshot {
+        DavTrafficSnapshot {
+            requests: self.traffic.requests.load(Ordering::Relaxed),
+            received_body_bytes: self.traffic.received_body_bytes.load(Ordering::Relaxed),
+            sent_file_bytes: self.traffic.sent_file_bytes.load(Ordering::Relaxed),
+        }
     }
 
     pub fn url_for(&self, remote_path: &str) -> AppResult<Url> {
@@ -136,6 +160,7 @@ impl WebDavClient {
         if let Some(body) = body {
             request = request.body(body);
         }
+        self.traffic.requests.fetch_add(1, Ordering::Relaxed);
         let response = request.send().await.map_err(|e| {
             tracing::warn!(error=%e, "WebDAV request failed");
             AppError::retryable("DAV_CONNECTION_FAILED", "无法连接 WebDAV 服务")
@@ -174,14 +199,17 @@ impl WebDavClient {
         })
     }
 
-    async fn response_bytes(response: Response, operation: &str) -> AppResult<Vec<u8>> {
+    async fn response_bytes(&self, response: Response, operation: &str) -> AppResult<Vec<u8>> {
         let status = response.status();
         Self::check_status(status, operation)?;
-        response
-            .bytes()
-            .await
-            .map(|b| b.to_vec())
-            .map_err(|_| AppError::retryable("DAV_CONNECTION_FAILED", "读取 WebDAV 响应失败"))
+        let mut stream = response.bytes_stream();
+        let mut body = Vec::new();
+        while let Some(chunk) = stream.next().await {
+            let chunk = chunk.map_err(|_| AppError::retryable("DAV_CONNECTION_FAILED", "读取 WebDAV 响应失败"))?;
+            self.traffic.received_body_bytes.fetch_add(chunk.len() as u64, Ordering::Relaxed);
+            body.extend_from_slice(&chunk);
+        }
+        Ok(body)
     }
 
     pub async fn options_header(&self) -> AppResult<(String, bool)> {
@@ -232,7 +260,7 @@ impl WebDavClient {
             )
             .await?;
         let status = response.status();
-        let body = Self::response_bytes(response, "PROPFIND").await?;
+        let body = self.response_bytes(response, "PROPFIND").await?;
         if status != StatusCode::MULTI_STATUS && !status.is_success() {
             Self::check_status(status, "PROPFIND")?;
         }
@@ -253,6 +281,7 @@ impl WebDavClient {
             let chunk = chunk.map_err(|_| {
                 AppError::retryable("DAV_CONNECTION_FAILED", "读取 WebDAV 文件流失败")
             })?;
+            self.traffic.received_body_bytes.fetch_add(chunk.len() as u64, Ordering::Relaxed);
             hasher.update(&chunk);
             size += chunk.len() as u64;
         }
@@ -332,6 +361,7 @@ impl WebDavClient {
             let chunk = chunk.map_err(|_| {
                 AppError::retryable("DAV_CONNECTION_FAILED", "读取 WebDAV 文件流失败")
             })?;
+            self.traffic.received_body_bytes.fetch_add(chunk.len() as u64, Ordering::Relaxed);
             file.write_all(&chunk)
                 .await
                 .map_err(|e| AppError::new("LOCAL_STAGING_FAILED", e.to_string()))?;
@@ -353,7 +383,7 @@ impl WebDavClient {
         let response = self
             .send(Method::GET, self.url_for(path)?, HeaderMap::new(), None)
             .await?;
-        Self::response_bytes(response, "GET").await
+        self.response_bytes(response, "GET").await
     }
 
     pub(crate) async fn get_bytes_limited(&self, path: &str, limit: usize) -> AppResult<(Vec<u8>, Option<String>)> {
@@ -368,6 +398,7 @@ impl WebDavClient {
         let mut contents = Vec::new();
         while let Some(chunk) = stream.next().await {
             let chunk = chunk.map_err(|_| AppError::retryable("DAV_CONNECTION_FAILED", "读取 WebDAV 文件流失败"))?;
+            self.traffic.received_body_bytes.fetch_add(chunk.len() as u64, Ordering::Relaxed);
             if contents.len().saturating_add(chunk.len()) > limit {
                 return Err(AppError::new("DAV_FILE_TOO_LARGE", "远端文件超过换行比较大小限制"));
             }
@@ -441,8 +472,10 @@ impl WebDavClient {
             .await
             .map_err(|e| AppError::new("LOCAL_FILE_READ", e.to_string()))?;
         let mut transferred = 0_u64;
+        let traffic = self.traffic.clone();
         let stream = ReaderStream::new(file).map(move |chunk| {
             if let Ok(bytes) = &chunk {
+                traffic.sent_file_bytes.fetch_add(bytes.len() as u64, Ordering::Relaxed);
                 transferred = transferred.saturating_add(bytes.len() as u64);
                 if let Some(progress) = &progress {
                     progress(transferred);

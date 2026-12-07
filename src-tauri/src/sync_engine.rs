@@ -6,6 +6,7 @@ mod remote_files;
 mod conflict;
 mod binding;
 mod cleanup;
+mod metrics;
 pub(crate) use cleanup::{CleanupSelection, RemoteCleanupInventory, RemoteCleanupResult};
 
 use plan::{build_plan, preview_from_plan};
@@ -376,7 +377,9 @@ impl SyncCoordinator {
 
     async fn sync_locked(&self, root: &RootRecord, summary: &mut SyncSummaryDto) -> AppResult<()> {
         self.ensure_sync_active(&root.id).await?;
-        let (account, client) = self.bound_client(root).await?;
+        let (account, client) = self.client_for(&root.account_id).await?;
+        let mut observation = metrics::SyncObservation::new(&root.id, &client);
+        self.verify_remote_binding(root, &client).await?;
         let git_tracked_paths = if root.exclude_git_tracked {
             crate::git::tracked_paths_async(&root.local_path).await?
         } else {
@@ -445,14 +448,17 @@ impl SyncCoordinator {
             .apply_rule_state(&root.id, &ignored, &reenabled)
             .await?;
         self.db.set_root_status(&root.id, "SCANNING_LOCAL").await?;
+        observation.begin_local_scan();
         let local = scan_local_cached_excluding_async(
             &root.local_path,
             &rules,
             &old_baseline,
             &git_tracked_paths,
         ).await?;
+        observation.local_files(local.len());
         self.ensure_sync_active(&root.id).await?;
         self.db.set_root_status(&root.id, "SCANNING_REMOTE").await?;
+        observation.begin_remote_scan();
         let remote = scan_remote(
             &client,
             &root.remote_path,
@@ -462,6 +468,8 @@ impl SyncCoordinator {
             capabilities.strong_etag_verified,
         )
         .await?;
+        observation.remote_files(remote.len());
+        observation.begin_planning();
         let line_ending_equivalent = line_ending_equivalent_paths(
             &client,
             &root.remote_path,
@@ -492,6 +500,7 @@ impl SyncCoordinator {
             &capabilities,
         );
         self.db.set_root_status(&root.id, "SYNCING").await?;
+        observation.begin_execution();
         let pending_paths = self.db.paths_needing_reconciliation(&root.id).await?;
         let baseline_by_key: HashMap<_, _> = baseline.iter().map(|entry| (entry.path_key.as_str(), entry)).collect();
         let mut transfer_jobs = Vec::new();
@@ -801,6 +810,7 @@ impl SyncCoordinator {
         {
             self.db.mark_initial_completed(&root.id).await?;
         }
+        observation.completed();
         Ok(())
     }
 
