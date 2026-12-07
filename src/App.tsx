@@ -1,19 +1,28 @@
-import { useState } from 'react';
+import { lazy, Suspense, useState } from 'react';
 import { DiscoveredProject } from './types/dto';
 import { useSyncStore } from './stores/syncStore';
 import { CommandRail } from './components/shell/CommandRail';
 import { TopHeader } from './components/shell/TopHeader';
 import { OverviewDashboard } from './features/overview/OverviewDashboard';
-import { ProjectDetailView } from './features/projects/ProjectDetailView';
-import { ConflictCenter } from './features/conflicts/ConflictCenter';
-import { WebDavManager } from './features/webdav/WebDavManager';
-import { SyncHistoryView } from './features/history/SyncHistoryView';
-import { SettingsView } from './features/settings/SettingsView';
 import { useAppUpdates } from './features/settings/useAppUpdates';
-import { AddProjectWizard } from './features/wizard/AddProjectWizard';
-import { ProjectManagementView } from './features/projects/ProjectManagementView';
-import { AiSettingsView } from './features/ai/AiSettingsView';
-import { AiMergeModal } from './features/ai/AiMergeModal';
+
+const ProjectDetailView = lazy(() => import('./features/projects/ProjectDetailView').then((module) => ({ default: module.ProjectDetailView })));
+const ConflictCenter = lazy(() => import('./features/conflicts/ConflictCenter').then((module) => ({ default: module.ConflictCenter })));
+const WebDavManager = lazy(() => import('./features/webdav/WebDavManager').then((module) => ({ default: module.WebDavManager })));
+const SyncHistoryView = lazy(() => import('./features/history/SyncHistoryView').then((module) => ({ default: module.SyncHistoryView })));
+const SettingsView = lazy(() => import('./features/settings/SettingsView').then((module) => ({ default: module.SettingsView })));
+const AddProjectWizard = lazy(() => import('./features/wizard/AddProjectWizard').then((module) => ({ default: module.AddProjectWizard })));
+const ProjectManagementView = lazy(() => import('./features/projects/ProjectManagementView').then((module) => ({ default: module.ProjectManagementView })));
+const AiSettingsView = lazy(() => import('./features/ai/AiSettingsView').then((module) => ({ default: module.AiSettingsView })));
+const AiMergeModal = lazy(() => import('./features/ai/AiMergeModal').then((module) => ({ default: module.AiMergeModal })));
+
+function LoadingView() {
+  return <div role="status" className="flex h-full items-center justify-center text-xs text-slate-600 dark:text-slate-300">正在加载…</div>;
+}
+
+function LoadingDialog() {
+  return <div role="status" className="fixed inset-0 z-[100] flex items-center justify-center bg-slate-900/40 text-sm text-white">正在加载…</div>;
+}
 
 export function App() {
   const updates = useAppUpdates();
@@ -132,7 +141,7 @@ export function App() {
               </div>
             </div>
           ) : (
-            <>
+            <Suspense fallback={<LoadingView />}>
               {currentNav === 'overview' && (
                 <OverviewDashboard
                   roots={roots}
@@ -209,37 +218,41 @@ export function App() {
               {currentNav === 'ai' && <AiSettingsView />}
 
               {currentNav === 'settings' && <SettingsView roots={roots} onSaved={refreshAll} updates={updates} />}
-            </>
+            </Suspense>
           )}
         </main>
       </div>
 
       {/* 5-Step Project Wizard Modal */}
-      {isWizardOpen && (
-        <AddProjectWizard
-          isOpen
-          remoteProject={remoteProject}
-          onClose={() => { setIsWizardOpen(false); setRemoteProject(null); }}
-          accounts={accounts}
-          onProjectCreated={refreshAll}
-        />
-      )}
+      <Suspense fallback={<LoadingDialog />}>
+        {isWizardOpen && (
+          <AddProjectWizard
+            isOpen
+            remoteProject={remoteProject}
+            onClose={() => { setIsWizardOpen(false); setRemoteProject(null); }}
+            accounts={accounts}
+            onProjectCreated={refreshAll}
+          />
+        )}
+      </Suspense>
 
       {/* Global AI Merge & Agent Workspace Modal */}
-      <AiMergeModal
-        key={aiSession?.conflictId}
-        session={aiSession}
-        waitingCount={aiMergeQueue.length}
-        completedCount={mergeResults.applied + mergeResults.skipped + mergeResults.failed}
-        nextPath={conflicts.find((item) => item.id === aiMergeQueue[0])?.relativePath}
-        onRegenerate={regenerateAiMerge}
-        projectName={roots.find((r) => r.id === conflicts.find((c) => c.id === aiSession?.conflictId)?.rootId)?.name || 'ProjectSync'}
-        onRefine={refineAiMerge}
-        onApply={applyAiMerge}
-        onClose={() => setAiSessionOpen(false)}
-        onCancel={cancelAiMerge}
-        onOpenAiSettings={() => setCurrentNav('ai')}
-      />
+      <Suspense fallback={<LoadingDialog />}>
+        {aiSession && <AiMergeModal
+          key={aiSession.conflictId}
+          session={aiSession}
+          waitingCount={aiMergeQueue.length}
+          completedCount={mergeResults.applied + mergeResults.skipped + mergeResults.failed}
+          nextPath={conflicts.find((item) => item.id === aiMergeQueue[0])?.relativePath}
+          onRegenerate={regenerateAiMerge}
+          projectName={roots.find((r) => r.id === conflicts.find((c) => c.id === aiSession.conflictId)?.rootId)?.name || 'ProjectSync'}
+          onRefine={refineAiMerge}
+          onApply={applyAiMerge}
+          onClose={() => setAiSessionOpen(false)}
+          onCancel={cancelAiMerge}
+          onOpenAiSettings={() => setCurrentNav('ai')}
+        />}
+      </Suspense>
     </div>
   );
 }

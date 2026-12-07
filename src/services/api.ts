@@ -28,9 +28,7 @@ import type {
   RefineAiMergeInput,
   SyncAction,
 } from '../types/dto';
-import { mockEngine } from './mockEngine';
-
-export { mockEngine } from './mockEngine';
+const getMockEngine = async () => (await import('./mockEngine')).mockEngine;
 
 export interface HistoryFilters {
   action?: SyncAction;
@@ -83,7 +81,7 @@ export const api = {
       const { invoke } = await import('@tauri-apps/api/core');
       return invoke('list_sync_roots');
     }
-    return mockEngine.listSyncRoots();
+    return (await getMockEngine()).listSyncRoots();
   },
 
   async confirmInitialSync(rootId: string): Promise<void> {
@@ -100,7 +98,7 @@ export const api = {
       const { invoke } = await import('@tauri-apps/api/core');
       return invoke('sync_now', { rootId });
     }
-    return mockEngine.syncNow(rootId);
+    return (await getMockEngine()).syncNow(rootId);
   },
 
   async pauseSync(rootId: string): Promise<void> {
@@ -108,7 +106,7 @@ export const api = {
       const { invoke } = await import('@tauri-apps/api/core');
       return invoke('pause_sync', { rootId });
     }
-    return mockEngine.pauseSync(rootId);
+    return (await getMockEngine()).pauseSync(rootId);
   },
 
   async resumeSync(rootId: string): Promise<void> {
@@ -116,7 +114,7 @@ export const api = {
       const { invoke } = await import('@tauri-apps/api/core');
       return invoke('resume_sync', { rootId });
     }
-    return mockEngine.resumeSync(rootId);
+    return (await getMockEngine()).resumeSync(rootId);
   },
 
   async listConflicts(): Promise<ConflictItemDto[]> {
@@ -124,7 +122,7 @@ export const api = {
       const { invoke } = await import('@tauri-apps/api/core');
       return invoke('list_conflicts');
     }
-    return mockEngine.listConflicts();
+    return (await getMockEngine()).listConflicts();
   },
 
   async resolveConflict(conflictId: string, resolution: ConflictResolution): Promise<{ success: boolean; message: string }> {
@@ -132,7 +130,7 @@ export const api = {
       const { invoke } = await import('@tauri-apps/api/core');
       return invoke('resolve_conflict', { conflictId, resolution });
     }
-    return mockEngine.resolveConflict(conflictId, resolution);
+    return (await getMockEngine()).resolveConflict(conflictId, resolution);
   },
 
   async excludeConflictFile(conflictId: string): Promise<{ success: boolean; message: string }> {
@@ -140,7 +138,7 @@ export const api = {
       const { invoke } = await import('@tauri-apps/api/core');
       return invoke('exclude_conflict_file', { conflictId });
     }
-    return mockEngine.excludeConflictFile(conflictId);
+    return (await getMockEngine()).excludeConflictFile(conflictId);
   },
 
   async listWebDavAccounts(): Promise<WebDavAccountDto[]> {
@@ -148,7 +146,7 @@ export const api = {
       const { invoke } = await import('@tauri-apps/api/core');
       return invoke('list_webdav_accounts');
     }
-    return mockEngine.listWebDavAccounts();
+    return (await getMockEngine()).listWebDavAccounts();
   },
 
   async testWebDavConnection(url: string, username: string, password: string, tlsVerify = true): Promise<WebDavCapabilities> {
@@ -156,7 +154,7 @@ export const api = {
       const { invoke } = await import('@tauri-apps/api/core');
       return invoke('test_webdav_connection', { url, username, password, tlsVerify });
     }
-    return mockEngine.testWebDavConnection(url, username, password, tlsVerify);
+    return (await getMockEngine()).testWebDavConnection(url, username, password, tlsVerify);
   },
 
   async createWebDavAccount(account: CreateWebDavAccountInput): Promise<WebDavAccountDto> {
@@ -164,7 +162,7 @@ export const api = {
       const { invoke } = await import('@tauri-apps/api/core');
       return invoke('create_webdav_account', { account });
     }
-    return mockEngine.createWebDavAccount(account);
+    return (await getMockEngine()).createWebDavAccount(account);
   },
 
   async reprobeWebDavAccount(accountId: string): Promise<WebDavCapabilities> {
@@ -172,7 +170,7 @@ export const api = {
       const { invoke } = await import('@tauri-apps/api/core');
       return invoke('reprobe_webdav_account', { accountId });
     }
-    return mockEngine.reprobeWebDavAccount(accountId);
+    return (await getMockEngine()).reprobeWebDavAccount(accountId);
   },
 
   async previewInitialSync(accountId: string, localPath: string, remotePath: string, rules: SyncRuleDto[], excludeGitTracked: boolean): Promise<InitialSyncPreviewDto> {
@@ -180,7 +178,7 @@ export const api = {
       const { invoke } = await import('@tauri-apps/api/core');
       return invoke('preview_initial_sync', { accountId, localPath, remotePath, rules, excludeGitTracked });
     }
-    return mockEngine.previewInitialSync(accountId, localPath, remotePath, rules, excludeGitTracked);
+    return (await getMockEngine()).previewInitialSync(accountId, localPath, remotePath, rules, excludeGitTracked);
   },
 
   async createSyncRoot(data: {
@@ -195,7 +193,7 @@ export const api = {
       const { invoke } = await import('@tauri-apps/api/core');
       return invoke('create_sync_root', { data });
     }
-    return mockEngine.createSyncRoot(data);
+    return (await getMockEngine()).createSyncRoot(data);
   },
 
   async getSyncRules(rootId: string): Promise<SyncRuleDto[]> {
@@ -203,7 +201,7 @@ export const api = {
       const { invoke } = await import('@tauri-apps/api/core');
       return invoke('get_sync_rules', { rootId });
     }
-    return mockEngine.getSyncRules(rootId);
+    return (await getMockEngine()).getSyncRules(rootId);
   },
 
   async replaceSyncRules(rootId: string, newRules: SyncRuleDto[]): Promise<void> {
@@ -211,7 +209,7 @@ export const api = {
       const { invoke } = await import('@tauri-apps/api/core');
       return invoke('replace_sync_rules', { rootId, rules: newRules });
     }
-    return mockEngine.replaceSyncRules(rootId, newRules);
+    return (await getMockEngine()).replaceSyncRules(rootId, newRules);
   },
 
   async getFiles(rootId: string, limit = 100, offset = 0): Promise<SyncFilePageDto> {
@@ -219,7 +217,7 @@ export const api = {
       const { invoke } = await import('@tauri-apps/api/core');
       return invoke('list_files', { rootId, limit, offset });
     }
-    const files = await mockEngine.getFiles(rootId);
+    const files = await (await getMockEngine()).getFiles(rootId);
     return { items: files.slice(offset, offset + limit), total: files.length };
   },
 
@@ -228,7 +226,7 @@ export const api = {
       const { invoke } = await import('@tauri-apps/api/core');
       return invoke('get_pending_tasks');
     }
-    return mockEngine.getPendingTasks(mockAppSettings.ignoreRemoteDeleteWarnings);
+    return (await getMockEngine()).getPendingTasks(mockAppSettings.ignoreRemoteDeleteWarnings);
   },
 
   async handleRetainedRemoteFile(taskId: string, restore: boolean): Promise<void> {
@@ -236,7 +234,7 @@ export const api = {
       const { invoke } = await import('@tauri-apps/api/core');
       return invoke('handle_retained_remote_file', { taskId, restore });
     }
-    return mockEngine.handleRetainedRemoteFile(taskId, restore);
+    return (await getMockEngine()).handleRetainedRemoteFile(taskId, restore);
   },
 
   async querySyncHistory(keyword = '', limit = 50, rootId?: string, offset = 0, filters: HistoryFilters = {}): Promise<HistoryItemDto[]> {
@@ -248,7 +246,7 @@ export const api = {
         beforeTimestamp: filters.before?.timestamp ?? null, beforeId: filters.before?.id ?? null,
       });
     }
-    return mockEngine.querySyncHistory(keyword, limit, rootId, offset, filters);
+    return (await getMockEngine()).querySyncHistory(keyword, limit, rootId, offset, filters);
   },
 
   async updateWebDavAccount(accountId: string, account: { name: string; url: string; username: string; password?: string; tlsVerify: boolean }): Promise<WebDavAccountDto> {
@@ -274,7 +272,7 @@ export const api = {
       const { invoke } = await import('@tauri-apps/api/core');
       return invoke('update_sync_root', { rootId, data });
     }
-    return mockEngine.updateSyncRoot(rootId, data);
+    return (await getMockEngine()).updateSyncRoot(rootId, data);
   },
 
   async deleteSyncRoot(rootId: string): Promise<void> {
@@ -386,7 +384,7 @@ export const api = {
 
   async getConflictDetail(conflictId: string): Promise<ConflictItemDto> {
     if (!isTauriEnv) {
-      const item = mockEngine.conflicts.find((conflict) => conflict.id === conflictId);
+      const item = (await getMockEngine()).conflicts.find((conflict) => conflict.id === conflictId);
       if (!item) throw new Error('Conflict not found.');
       return item;
     }
