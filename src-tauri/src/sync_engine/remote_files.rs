@@ -14,6 +14,7 @@ pub(super) async fn ensure_remote_parent(client: &WebDavClient, path: &str) -> A
 #[derive(Default)]
 pub(super) struct ParentDirectoryCache {
     verified: AsyncMutex<HashSet<String>>,
+    write_locks: Mutex<HashMap<String, Arc<AsyncMutex<()>>>>,
 }
 
 impl ParentDirectoryCache {
@@ -46,6 +47,42 @@ impl ParentDirectoryCache {
     pub(super) async fn invalidate(&self) {
         self.verified.lock().await.clear();
     }
+
+    pub(super) async fn lock_parent(
+        &self, path: &str, cancellation: Option<&CancellationToken>,
+    ) -> AppResult<tokio::sync::OwnedMutexGuard<()>> {
+        let parent = normalize_remote_path(&remote_parent_path(path))?;
+        let lock = {
+            let mut locks = self.write_locks.lock()
+                .map_err(|_| AppError::new("ENGINE_LOCK_FAILED", "远端目录写入队列不可用"))?;
+            locks.entry(parent).or_insert_with(|| Arc::new(AsyncMutex::new(()))).clone()
+        };
+        if let Some(cancellation) = cancellation {
+            tokio::select! {
+                biased;
+                _ = cancellation.cancelled() => Err(AppError::new("TASK_CANCELLED", "用户已取消当前文件传输")),
+                guard = lock.lock_owned() => Ok(guard),
+            }
+        } else {
+            Ok(lock.lock_owned().await)
+        }
+    }
+}
+
+#[tokio::test]
+async fn parent_write_queue_is_scoped_and_can_be_cancelled() {
+    let cache = ParentDirectoryCache::default();
+    let held = cache.lock_parent("/a/first", None).await.unwrap();
+    let cancellation = CancellationToken::new();
+    let waiting = cache.lock_parent("/a/second", Some(&cancellation));
+    tokio::pin!(waiting);
+    assert!(tokio::time::timeout(std::time::Duration::from_millis(20), &mut waiting).await.is_err());
+    let other = tokio::time::timeout(std::time::Duration::from_secs(1), cache.lock_parent("/b/file", None)).await.unwrap().unwrap();
+    cancellation.cancel();
+    assert_eq!(waiting.await.unwrap_err().code, "TASK_CANCELLED");
+    drop(other);
+    drop(held);
+    assert!(cache.lock_parent("/a/third", None).await.is_ok());
 }
 
 pub(super) async fn put_remote_create_only(

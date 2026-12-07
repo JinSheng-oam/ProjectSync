@@ -67,6 +67,18 @@ pub(super) async fn upload_with_parent_retry(
             ensure_remote_parent(client, destination).await?;
         }
         ensure_task_not_cancelled(cancellation)?;
+        let uses_server_lock = capabilities.supports_lock && if item.action == SyncAction::UploadNew {
+            !capabilities.supports_if_none_match
+        } else {
+            !capabilities.supports_if_match
+        };
+        let _parent_guard = if uses_server_lock {
+            match parent_cache {
+                Some(cache) => Some(cache.lock_parent(destination, cancellation).await?),
+                None => None,
+            }
+        } else { None };
+        ensure_task_not_cancelled(cancellation)?;
         let result = if item.action == SyncAction::UploadNew {
             put_remote_create_only(client, &local.absolute_path, destination, capabilities, Some(progress.clone())).await
         } else {
