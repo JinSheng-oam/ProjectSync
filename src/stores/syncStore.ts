@@ -43,6 +43,10 @@ export function needsFreshMerge(message: string | null) {
   return /LOCAL_FILE_CHANGED|DAV_PRECONDITION_FAILED|HASH_MISMATCH|AI_MERGE_PREVIEW_STALE|AI_MERGE_PREVIEW_EXPIRED/.test(message ?? '');
 }
 
+export function aiMergeNotNeeded(message: string | null) {
+  return /AI_MERGE_NOT_NEEDED/.test(message ?? '');
+}
+
 type DataSlice = 'roots' | 'accounts' | 'conflicts' | 'tasks' | 'history' | 'settings';
 const ALL_SLICES: DataSlice[] = ['roots', 'accounts', 'conflicts', 'tasks', 'history', 'settings'];
 type TransferProgress = {
@@ -507,7 +511,7 @@ export function useSyncStore() {
 
   const cancelAiMerge = () => {
     if (!aiSession || aiSession.status === 'merging' || aiSession.status === 'applying') return;
-    const key = aiSession.status === 'error' ? 'failed' : 'skipped';
+    const key = aiSession.status === 'error' && !aiMergeNotNeeded(aiSession.error) ? 'failed' : 'skipped';
     setMergeResults((counts) => ({ ...counts, [key]: counts[key] + 1 }));
     setAiSession(null);
   };

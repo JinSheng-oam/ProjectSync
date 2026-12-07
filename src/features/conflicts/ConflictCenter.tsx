@@ -15,7 +15,7 @@ import {
 import { AiSettingsDto, ConflictItemDto, ConflictResolution, SyncRootDto, WebDavAccountDto } from '../../types/dto';
 import { Button } from '../../components/common/UIComponents';
 import { api } from '../../services/api';
-import { AiMergeSession } from '../../stores/syncStore';
+import { AiMergeSession, aiMergeNotNeeded } from '../../stores/syncStore';
 
 interface ConflictCenterProps {
   conflicts: ConflictItemDto[];
@@ -244,7 +244,7 @@ export function ConflictCenter({
                         {hasSession && (
                           <span className="px-1.5 py-0.5 rounded text-[11px] font-medium bg-indigo-100 text-indigo-700 dark:bg-indigo-950 dark:text-indigo-300 flex items-center gap-0.5">
                             <Sparkles className="w-2.5 h-2.5" />
-                            {aiSession.status === 'merging' ? '合并中' : aiSession.status === 'error' ? '合并失败' : 'AI 待审'}
+                            {aiSession.status === 'merging' ? '合并中' : aiMergeNotNeeded(aiSession.error) ? '无需合并' : aiSession.status === 'error' ? '合并失败' : 'AI 待审'}
                           </span>
                         )}
                         {queuedIds.has(item.id) && <span className="text-[11px] text-indigo-600 dark:text-indigo-300">排队中</span>}
@@ -432,12 +432,10 @@ export function ConflictCenter({
                     }`}
                     onClick={() => {
                       if (missingVersion) return;
-                      if (!aiConfigured) {
-                        onOpenAiSettings();
-                        return;
-                      }
                       if (isAiMergingThis) {
                         onOpenAiMergeModal();
+                      } else if (!aiConfigured) {
+                        onOpenAiSettings();
                       } else if (!isActiveQueued) {
                         onEnqueueAiMerges([activeConflict.id]);
                       }
@@ -461,7 +459,7 @@ export function ConflictCenter({
                     </span>
                     <span className="block text-[11px] leading-normal text-slate-600 dark:text-slate-400">
                       {isAiMergingThis
-                        ? '已保留合并状态，点击即可继续与 AI Agent 交互微调并确认写入。'
+                        ? aiMergeNotNeeded(aiSession?.error ?? null) ? '无需调用 AI，点击查看处理提示。' : '已保留合并状态，点击即可继续与 AI Agent 交互微调并确认写入。'
                         : missingVersion
                         ? `${missingVersion}版本不存在，请选择保留现存版本或手动裁决。`
                         : isActiveQueued

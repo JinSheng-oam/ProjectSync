@@ -124,6 +124,25 @@ pub(super) async fn read_ai_remote_source(
     Ok(bytes)
 }
 
+fn ensure_merge_needed(local: &str, remote: &str) -> AppResult<()> {
+    if local.contains('\0') || remote.contains('\0') {
+        return Err(AppError::new("AI_MERGE_BINARY", "AI 合并仅支持 UTF-8 文本文件"));
+    }
+    let message = if local == remote {
+        Some("两端内容已一致，无需调用 AI。请重新同步该项目，让同步引擎重新判断冲突。")
+    } else if local.replace("\r\n", "\n").replace('\r', "\n")
+        == remote.replace("\r\n", "\n").replace('\r', "\n")
+    {
+        Some("两端内容仅换行方式不同，无需调用 AI。请重新同步该项目，让同步引擎重新判断冲突。")
+    } else {
+        None
+    };
+    match message {
+        Some(message) => Err(AppError::new("AI_MERGE_NOT_NEEDED", message)),
+        None => Ok(()),
+    }
+}
+
 impl SyncCoordinator {
     pub async fn regenerate_ai_merge(&self, conflict_id: &str) -> AppResult<AiMergePreviewDto> {
         let (root_id, _, _, _, _, _) = self.db.conflict_record(conflict_id).await?;
@@ -163,9 +182,6 @@ impl SyncCoordinator {
     }
 
     pub async fn preview_ai_merge(&self, conflict_id: &str) -> AppResult<AiMergePreviewDto> {
-        let config = load_merge_config(&self.db)
-            .await?
-            .ok_or_else(|| AppError::new("AI_NOT_CONFIGURED", "请先在 AI 设置中配置冲突合并后端"))?;
         let (root_id, path, local_hash, remote_hash, _base_hash, expected_etag) =
             self.db.conflict_record(conflict_id).await?;
         let local_hash = local_hash
@@ -227,6 +243,10 @@ impl SyncCoordinator {
             .map_err(|_| AppError::new("AI_MERGE_BINARY", "AI 合并仅支持 UTF-8 文本文件"))?;
         let remote_text = String::from_utf8(remote_bytes)
             .map_err(|_| AppError::new("AI_MERGE_BINARY", "AI 合并仅支持 UTF-8 文本文件"))?;
+        ensure_merge_needed(&local_text, &remote_text)?;
+        let config = load_merge_config(&self.db)
+            .await?
+            .ok_or_else(|| AppError::new("AI_NOT_CONFIGURED", "请先在 AI 设置中配置冲突合并后端"))?;
         let user_message = serde_json::to_string_pretty(&serde_json::json!({
             "relativePath": path,
             "mergeInstruction": config.merge_prompt,
@@ -699,7 +719,27 @@ fn cleanup_ai_merge_previews(data_dir: &Path) {
 
 #[cfg(test)]
 mod ai_merge_response_tests {
-    use super::{parse_ai_merge_response, AiMergePreviewRecord};
+    use super::{ensure_merge_needed, parse_ai_merge_response, AiMergePreviewRecord};
+
+    #[test]
+    fn skips_only_identical_or_line_ending_equivalent_text() {
+        for (local, remote) in [
+            ("相同", "相同"),
+            ("中文\r\nsecond\r\n", "中文\nsecond\n"),
+            ("first\rsecond", "first\nsecond"),
+        ] {
+            assert_eq!(ensure_merge_needed(local, remote).unwrap_err().code, "AI_MERGE_NOT_NEEDED");
+        }
+        for (local, remote) in [
+            ("first\n", "first"),
+            ("a b\n", "ab\r\n"),
+            ("\u{feff}text\n", "text\r\n"),
+            ("local\n", "remote\r\n"),
+        ] {
+            assert!(ensure_merge_needed(local, remote).is_ok());
+        }
+        assert_eq!(ensure_merge_needed("binary\0x", "binary\0x").unwrap_err().code, "AI_MERGE_BINARY");
+    }
 
     #[test]
     fn preview_remote_size_uses_the_original_utf8_bytes() {

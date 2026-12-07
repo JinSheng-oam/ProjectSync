@@ -2,7 +2,7 @@ import { useEffect, useState, useRef } from 'react';
 import { createPortal } from 'react-dom';
 import { Sparkles, Cpu, Minimize2, X, Copy, Check, LoaderCircle, AlertTriangle } from 'lucide-react';
 import { Button } from '../../components/common/UIComponents';
-import { AiMergeSession, needsFreshMerge } from '../../stores/syncStore';
+import { AiMergeSession, aiMergeNotNeeded, needsFreshMerge } from '../../stores/syncStore';
 import { useDialogFocus } from '../../components/common/useDialogFocus';
 import { MergeLineDiff } from './MergeLineDiff';
 
@@ -70,6 +70,8 @@ export function AiMergeModal({
 
   if (!session || !session.isOpen) return null;
 
+  const mergeNotNeeded = aiMergeNotNeeded(session.error);
+
   const handleCopyPath = () => {
     if (session.relativePath) {
       navigator.clipboard.writeText(session.relativePath);
@@ -130,7 +132,7 @@ export function AiMergeModal({
 
   const modalDom = (
     <div className="fixed inset-0 z-[100] flex items-center justify-center bg-slate-900/60 p-4 backdrop-blur-sm dark:bg-black/80 animate-in fade-in duration-150">
-      <div role="dialog" aria-modal={!confirmCancel} aria-label="AI 合并评审" {...dialogFocus} className="flex h-[88vh] max-h-[780px] min-h-0 w-full max-w-6xl flex-col rounded-2xl border border-slate-200/90 bg-white shadow-soft-lg dark:border-slate-800 dark:bg-slate-900 overflow-hidden">
+      <div role="dialog" aria-modal={!confirmCancel} aria-label="AI 合并评审" {...dialogFocus} className={`flex max-h-[780px] min-h-0 w-full flex-col overflow-hidden rounded-2xl border border-slate-200/90 bg-white shadow-soft-lg dark:border-slate-800 dark:bg-slate-900 ${mergeNotNeeded ? 'max-w-3xl' : 'h-[88vh] max-w-6xl'}`}>
         {/* Modal Top Header */}
         <div className="flex items-center justify-between gap-4 border-b border-slate-200 px-5 py-3 dark:border-slate-800 bg-slate-50/80 dark:bg-slate-950/80 shrink-0">
           <div className="flex items-center gap-3 min-w-0">
@@ -161,7 +163,7 @@ export function AiMergeModal({
                       ? '分析生成中'
                       : isBusyApplying
                         ? '正在写入'
-                        : '就绪'}
+                        : mergeNotNeeded ? '无需合并' : session.status === 'error' ? '需要处理' : '就绪'}
                   </span>
                 </span>
               </div>
@@ -202,7 +204,7 @@ export function AiMergeModal({
                 <span>{session.preview.model}</span>
               </span>
             )}
-            <button
+            {!mergeNotNeeded && <button
               type="button"
               onClick={onClose}
               disabled={isBusyApplying}
@@ -210,7 +212,7 @@ export function AiMergeModal({
               className="p-1.5 rounded-lg border border-slate-200 dark:border-slate-700 text-slate-500 hover:text-slate-800 dark:text-slate-400 dark:hover:text-slate-100 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors disabled:opacity-40"
             >
               <Minimize2 className="w-4 h-4" />
-            </button>
+            </button>}
             <button
               type="button"
               disabled={isBusyApplying || isBusyMerging}
@@ -221,7 +223,7 @@ export function AiMergeModal({
                   onCancel();
                 }
               }}
-              title={waitingCount > 0 ? '跳过当前文件' : '关闭并放弃合并'}
+              title={waitingCount > 0 ? '跳过当前文件' : mergeNotNeeded ? '返回冲突中心' : '关闭并放弃合并'}
               className="p-1.5 rounded-lg border border-slate-200 dark:border-slate-700 text-slate-500 hover:text-rose-600 dark:text-slate-400 dark:hover:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/40 transition-colors disabled:opacity-40"
             >
               <X className="w-4 h-4" />
@@ -233,7 +235,7 @@ export function AiMergeModal({
           {aiPreview && <Button variant="secondary" size="sm" onClick={() => setShowDiff((value) => !value)}>
             {showDiff ? '返回编辑器' : '查看行级差异'}
           </Button>}
-          {session.status === 'error' && (
+          {session.status === 'error' && !mergeNotNeeded && (
             <Button variant="secondary" size="sm" onClick={() => {
               if (session.preview || localDraftContent) setPreviousDraft(localDraftContent);
               void onRegenerate();
@@ -246,6 +248,15 @@ export function AiMergeModal({
         </div>
         {/* Modal Main Body: 7 Cols Editor + 5 Cols Agent Interaction */}
         <div className="flex-1 grid grid-cols-1 lg:grid-cols-12 min-h-0 overflow-hidden divide-y lg:divide-y-0 lg:divide-x divide-slate-200 dark:divide-slate-800">
+          {mergeNotNeeded ? (
+            <div className="flex items-center justify-center p-8 lg:col-span-12">
+              <div role="status" className="max-w-lg space-y-3 text-center text-sm text-slate-700 dark:text-slate-200">
+                <Check className="mx-auto h-8 w-8 text-emerald-600 dark:text-emerald-400" aria-hidden="true" />
+                <h4 className="text-base font-semibold text-slate-900 dark:text-slate-100">无需 AI 合并</h4>
+                <p>{session.error?.replace(/（AI_MERGE_NOT_NEEDED）$/, '')}</p>
+              </div>
+            </div>
+          ) : <>
           {showDiff && aiPreview ? (
             <div className="flex min-h-0 flex-col overflow-hidden lg:col-span-7">
               <MergeLineDiff local={aiPreview.localContent ?? ''} remote={aiPreview.remoteContent ?? ''} draft={localDraftContent} />
@@ -277,12 +288,13 @@ export function AiMergeModal({
             agentInstruction={agentInstruction}
             setAgentInstruction={setAgentInstruction}
           />
+          </>}
         </div>
 
         {/* Modal Footer Controls */}
         <div className="flex items-center justify-between border-t border-slate-200 px-5 py-3 dark:border-slate-800 bg-slate-50/90 dark:bg-slate-950/90 shrink-0">
           <div className="flex items-center gap-2 text-xs text-slate-500 dark:text-slate-400">
-            {isModified ? (
+            {mergeNotNeeded ? null : isModified ? (
               <span className="inline-flex items-center gap-1.5 text-amber-600 dark:text-amber-400 font-medium">
                 <span className="w-1.5 h-1.5 rounded-full bg-amber-500" />
                 已手动编辑合并结果
@@ -295,7 +307,7 @@ export function AiMergeModal({
           </div>
 
           <div className="flex items-center gap-2.5">
-            <Button
+            {!mergeNotNeeded && <Button
               variant="secondary"
               size="md"
               onClick={onClose}
@@ -304,9 +316,9 @@ export function AiMergeModal({
             >
               <Minimize2 className="h-3.5 w-3.5" />
               <span title="仅在应用本次运行期间保留">后台暂存</span>
-            </Button>
+            </Button>}
             <Button
-              variant="danger"
+              variant={mergeNotNeeded ? 'secondary' : 'danger'}
               size="md"
               onClick={() => {
                 if (isModified) {
@@ -317,9 +329,9 @@ export function AiMergeModal({
               }}
               disabled={isBusyApplying || isBusyMerging}
             >
-              {waitingCount > 0 ? '跳过当前文件' : '放弃合并'}
+              {waitingCount > 0 ? '跳过当前文件' : mergeNotNeeded ? '返回冲突中心' : '放弃合并'}
             </Button>
-            <Button
+            {!mergeNotNeeded && <Button
               variant="primary"
               size="md"
               onClick={() => void onApply(localDraftContent)}
@@ -332,7 +344,7 @@ export function AiMergeModal({
                 <Check className="h-4 w-4" />
               )}
               <span>{isBusyApplying ? '写入两端中…' : '确认写入两端'}</span>
-            </Button>
+            </Button>}
           </div>
         </div>
       </div>
