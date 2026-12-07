@@ -45,6 +45,14 @@ export function needsFreshMerge(message: string | null) {
 
 type DataSlice = 'roots' | 'accounts' | 'conflicts' | 'tasks' | 'history' | 'settings';
 const ALL_SLICES: DataSlice[] = ['roots', 'accounts', 'conflicts', 'tasks', 'history', 'settings'];
+type TransferProgress = {
+  rootId: string;
+  taskId: string;
+  path: string;
+  operation: TaskDto['action'];
+  bytesTransferred: number;
+  totalBytes: number;
+};
 
 export function useSyncStore() {
   const [theme, setTheme] = useState<'dark' | 'light'>(() => {
@@ -169,43 +177,43 @@ export function useSyncStore() {
   useEffect(() => {
     if (!api.isTauri) return;
     let mounted = true;
+    let progressFrame: number | null = null;
+    const progressQueue = new Map<string, TransferProgress>();
     const unlisteners: Array<() => void> = [];
+    const flushProgress = () => {
+      progressFrame = null;
+      if (!mounted || progressQueue.size === 0) return;
+      const updates = new Map(progressQueue);
+      progressQueue.clear();
+      const now = Date.now();
+      setTasks((current) => {
+        const existingIds = new Set(current.map((task) => task.id));
+        const existing = current.map((task) => {
+          const progress = updates.get(task.id);
+          if (!progress) return task;
+          return { ...task, status: 'Running' as const, bytesTransferred: progress.bytesTransferred, totalBytes: progress.totalBytes };
+        });
+        const added: TaskDto[] = [...updates.values()].filter((progress) => !existingIds.has(progress.taskId)).map((progress) => ({
+          id: progress.taskId, rootId: progress.rootId, path: progress.path, action: progress.operation,
+          status: 'Running', bytesTransferred: progress.bytesTransferred, totalBytes: progress.totalBytes,
+          retries: 0, createdAt: now, updatedAt: now,
+        }));
+        return [...added, ...existing];
+      });
+    };
     void import('@tauri-apps/api/event')
       .then(async ({ listen }) => {
         const subscriptions = await Promise.allSettled([
-          listen<{
-        rootId: string;
-        taskId: string;
-        path: string;
-        operation: TaskDto['action'];
-        bytesTransferred: number;
-        totalBytes: number;
-      }>('sync://progress', ({ payload }) => {
-        refreshVersions.current.tasks++;
-        progressByTaskId.current.set(payload.taskId, payload.bytesTransferred);
-        setTasks((current) => {
-          const existing = current.find((task) => task.id === payload.taskId);
-          if (existing) {
-            return current.map((task) => task.id === payload.taskId
-              ? { ...task, status: 'Running', bytesTransferred: payload.bytesTransferred, totalBytes: payload.totalBytes }
-              : task);
-          }
-          return [{
-            id: payload.taskId,
-            rootId: payload.rootId,
-            path: payload.path,
-            action: payload.operation,
-            status: 'Running',
-            bytesTransferred: payload.bytesTransferred,
-            totalBytes: payload.totalBytes,
-            retries: 0,
-            createdAt: Date.now(),
-            updatedAt: Date.now(),
-          }, ...current];
-        });
+          listen<TransferProgress>('sync://progress', ({ payload }) => {
+            refreshVersions.current.tasks++;
+            progressByTaskId.current.set(payload.taskId, payload.bytesTransferred);
+            progressQueue.set(payload.taskId, payload);
+            if (progressFrame === null) progressFrame = window.requestAnimationFrame(flushProgress);
           }),
           ...(['sync://task-completed', 'sync://task-failed', 'sync://task-cancelled'] as const).map((eventName) =>
             listen<{ taskId: string }>(eventName, ({ payload }) => {
+              refreshVersions.current.tasks++;
+              progressQueue.delete(payload.taskId);
               progressByTaskId.current.delete(payload.taskId);
               scheduleRefresh('tasks', 'roots');
             })),
@@ -232,6 +240,8 @@ export function useSyncStore() {
     return () => {
       mounted = false;
       unlisteners.forEach((unlisten) => unlisten());
+      if (progressFrame !== null) window.cancelAnimationFrame(progressFrame);
+      progressQueue.clear();
       if (refreshTimer.current !== null) window.clearTimeout(refreshTimer.current);
       refreshTimer.current = null;
       pendingSlices.current.clear();

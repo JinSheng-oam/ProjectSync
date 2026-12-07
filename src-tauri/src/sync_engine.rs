@@ -80,6 +80,17 @@ struct RootManifest {
 
 type TransferProgress = Arc<dyn Fn(u64) + Send + Sync>;
 
+fn progress_due(elapsed: std::time::Duration, transferred: u64, total: u64) -> bool {
+    transferred >= total || elapsed >= std::time::Duration::from_millis(250)
+}
+
+#[test]
+fn fast_transfers_are_throttled_but_the_final_progress_is_immediate() {
+    assert!(!progress_due(std::time::Duration::from_millis(10), 8 * 1024 * 1024, 16 * 1024 * 1024));
+    assert!(progress_due(std::time::Duration::from_millis(250), 1, 100));
+    assert!(progress_due(std::time::Duration::ZERO, 100, 100));
+}
+
 #[derive(Debug)]
 struct PendingDownload {
     path: String,
@@ -209,15 +220,12 @@ impl SyncCoordinator {
         let task_id = task_id.to_owned();
         let path = path.to_owned();
         let operation = serde_json::to_value(action).unwrap_or_default();
-        let last_emit = Arc::new(Mutex::new((Instant::now(), 0_u64)));
+        let last_emit = Mutex::new(Instant::now());
         Arc::new(move |transferred| {
             if let Ok(mut last) = last_emit.lock() {
                 let now = Instant::now();
-                if transferred >= total
-                    || transferred.saturating_sub(last.1) >= 256 * 1024
-                    || now.duration_since(last.0) >= std::time::Duration::from_millis(250)
-                {
-                    *last = (now, transferred);
+                if progress_due(now.duration_since(*last), transferred, total) {
+                    *last = now;
                     let _ = app.emit(
                         "sync://progress",
                         serde_json::json!({"rootId":root_id,"taskId":task_id,"path":path,"operation":operation,"bytesTransferred":transferred,"totalBytes":total}),
