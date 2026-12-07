@@ -48,7 +48,7 @@ pub async fn create_sync_root(
                 data.exclude_git_tracked,
             )
             .await?;
-        if let Err(error) = state.install_watcher(&root) {
+        if let Err(error) = state.install_watcher(&root).await {
             tracing::warn!(root_id=%root.id,error=%error,"local watcher unavailable; periodic scans remain active");
         }
         state.sync.schedule_sync(root.id.clone());
@@ -63,21 +63,25 @@ pub async fn update_sync_root(
     root_id: String,
     data: UpdateRootInput,
 ) -> ApiResult<()> {
-    api(state
-        .db
-        .update_root(
+    api(async {
+        let _configuration = state.watcher_config.lock().await;
+        state.db.update_root(
             &root_id,
             &data.name,
             data.poll_interval_seconds,
             data.debounce_ms,
             data.exclude_git_tracked,
         )
-        .await)
+        .await?;
+        state.update_watcher_git_exclusion(&root_id, data.exclude_git_tracked);
+        Ok(())
+    }.await)
 }
 
 #[tauri::command]
 pub async fn delete_sync_root(state: State<'_, AppState>, root_id: String) -> ApiResult<()> {
     api(async {
+        let _configuration = state.watcher_config.lock().await;
         state.db.delete_root(&root_id).await?;
         state.sync.cancel_root(&root_id);
         state.remove_watcher(&root_id);
@@ -97,7 +101,7 @@ pub async fn enable_sync_root(state: State<'_, AppState>, root_id: String) -> Ap
             .into_iter()
             .find(|r| r.id == root_id)
             .ok_or_else(|| crate::domain::AppError::new("ROOT_NOT_FOUND", "同步项目不存在"))?;
-        if let Err(error) = state.install_watcher(&root) {
+        if let Err(error) = state.install_watcher(&root).await {
             tracing::warn!(root_id=%root.id,error=%error,"local watcher unavailable; periodic scans remain active");
         }
         state.sync.schedule_sync(root_id);
@@ -109,6 +113,7 @@ pub async fn enable_sync_root(state: State<'_, AppState>, root_id: String) -> Ap
 #[tauri::command]
 pub async fn disable_sync_root(state: State<'_, AppState>, root_id: String) -> ApiResult<()> {
     api(async {
+        let _configuration = state.watcher_config.lock().await;
         state.db.set_root_enabled(&root_id, false).await?;
         state.sync.cancel_root(&root_id);
         state.remove_watcher(&root_id);

@@ -95,6 +95,15 @@ impl RuleEngine {
             .is_none_or(|parents| self.includes.is_match(path) || parents.is_match(path))
     }
 
+    /// Watcher events may represent directories or deleted paths. Only discard
+    /// a path if neither it nor anything under it can be synchronized.
+    pub(crate) fn may_affect_event(&self, path: &str) -> bool {
+        !self.is_excluded(path, false)
+            && !path.match_indices('/')
+                .any(|(index, _)| self.is_excluded(&path[..index], true))
+            && (self.includes(path) || self.may_include_at_or_below(path))
+    }
+
     pub(crate) fn is_excluded(&self, path: &str, is_directory: bool) -> bool {
         if is_transfer_staging_file(path) || path
             .split('/')

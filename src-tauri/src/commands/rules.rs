@@ -15,8 +15,11 @@ pub async fn replace_sync_rules(
     rules: Vec<SyncRuleDto>,
 ) -> ApiResult<()> {
     api(async {
+        let _configuration = state.watcher_config.lock().await;
         let _ = RuleEngine::compile(&rules)?;
-        state.db.replace_rules(&root_id, &rules).await
+        state.db.replace_rules(&root_id, &rules).await?;
+        state.update_watcher_rules(&root_id, &rules);
+        Ok(())
     }
     .await)
 }

@@ -1,5 +1,8 @@
+mod watcher;
+
 use crate::{
     domain::{AppError, AppResult, SyncRootDto},
+    filesystem::RuleEngine,
     storage::Database,
     sync_engine::SyncCoordinator,
 };
@@ -7,21 +10,23 @@ use notify::{RecommendedWatcher, RecursiveMode, Watcher};
 use std::{
     collections::{HashMap, HashSet},
     path::PathBuf,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, RwLock},
     time::Duration,
 };
 use tauri::{AppHandle, Manager};
-use tokio::{sync::mpsc, task::JoinHandle, time::Instant};
+use tokio::{sync::{mpsc, Mutex as AsyncMutex}, task::JoinHandle, time::Instant};
 use tracing_appender::non_blocking::WorkerGuard;
+use watcher::{WatchedRoot, WatchFilter, WatchSignal};
 
 #[derive(Clone)]
 pub struct AppState {
     pub db: Database,
     pub sync: SyncCoordinator,
     pub data_dir: PathBuf,
-    watchers: Arc<Mutex<HashMap<String, RecommendedWatcher>>>,
-    watch_sender: mpsc::UnboundedSender<String>,
-    watch_receiver: Arc<Mutex<Option<mpsc::UnboundedReceiver<String>>>>,
+    watchers: Arc<Mutex<HashMap<String, WatchedRoot>>>,
+    pub(crate) watcher_config: Arc<AsyncMutex<()>>,
+    watch_sender: mpsc::UnboundedSender<Arc<WatchSignal>>,
+    watch_receiver: Arc<Mutex<Option<mpsc::UnboundedReceiver<Arc<WatchSignal>>>>>,
     _log_guard: Arc<Mutex<Option<WorkerGuard>>>,
 }
 
@@ -63,17 +68,45 @@ impl AppState {
             sync,
             data_dir,
             watchers: Arc::new(Mutex::new(HashMap::new())),
+            watcher_config: Arc::new(AsyncMutex::new(())),
             watch_sender,
             watch_receiver: Arc::new(Mutex::new(Some(watch_receiver))),
             _log_guard: Arc::new(Mutex::new(Some(guard))),
         })
     }
 
-    pub fn install_watcher(&self, root: &SyncRootDto) -> AppResult<()> {
+    pub async fn install_watcher(&self, root: &SyncRootDto) -> AppResult<()> {
+        let _configuration = self.watcher_config.lock().await;
         if !root.enabled {
             self.remove_watcher(&root.id);
             return Ok(());
         }
+        let current = self.db.root(&root.id).await?;
+        if !current.enabled {
+            self.remove_watcher(&root.id);
+            return Ok(());
+        }
+        if self.watchers.lock().map_err(|_| AppError::new("WATCHER_ERROR", "本地文件监听状态不可用"))?.contains_key(&root.id) {
+            return Ok(());
+        }
+        let rules = self.db.rules(&root.id).await?;
+        let filter = Arc::new(RwLock::new(WatchFilter::new(
+            current.local_path.clone(), RuleEngine::compile(&rules)?, current.exclude_git_tracked,
+        )));
+        let signal = Arc::new(WatchSignal::new(root.id.clone(), self.watch_sender.clone()));
+        let callback_filter = filter.clone();
+        let callback_signal = signal.clone();
+        let mut watcher = RecommendedWatcher::new(
+            move |result: notify::Result<notify::Event>| {
+                let affects_sync = match result {
+                    Ok(event) => callback_filter.read().map(|filter| filter.affects_sync(&event)).unwrap_or(true),
+                    Err(_) => true,
+                };
+                if affects_sync { callback_signal.changed(); }
+            },
+            notify::Config::default(),
+        )
+        .map_err(|e| AppError::new("WATCHER_ERROR", format!("创建本地文件监听失败：{e}")))?;
         let mut watchers = self
             .watchers
             .lock()
@@ -81,24 +114,35 @@ impl AppState {
         if watchers.contains_key(&root.id) {
             return Ok(());
         }
-        let tx = self.watch_sender.clone();
-        let root_id = root.id.clone();
-        let mut watcher = RecommendedWatcher::new(
-            move |result: notify::Result<notify::Event>| {
-                if let Ok(event) = result {
-                    if !matches!(event.kind, notify::EventKind::Access(_)) {
-                        let _ = tx.send(root_id.clone());
-                    }
-                }
-            },
-            notify::Config::default(),
-        )
-        .map_err(|e| AppError::new("WATCHER_ERROR", format!("创建本地文件监听失败：{e}")))?;
         watcher
-            .watch(&PathBuf::from(&root.local_path), RecursiveMode::Recursive)
+            .watch(&current.local_path, RecursiveMode::Recursive)
             .map_err(|e| AppError::new("WATCHER_ERROR", format!("监听本地同步目录失败：{e}")))?;
-        watchers.insert(root.id.clone(), watcher);
+        watchers.insert(root.id.clone(), WatchedRoot { _watcher: watcher, filter, signal });
         Ok(())
+    }
+
+    pub fn update_watcher_rules(&self, root_id: &str, rules: &[crate::domain::SyncRuleDto]) {
+        let Ok(engine) = RuleEngine::compile(rules) else { return; };
+        if let Ok(watchers) = self.watchers.lock() {
+            if let Some(watcher) = watchers.get(root_id) {
+                if let Ok(mut filter) = watcher.filter.write() { filter.rules = engine; }
+                watcher.signal.changed();
+            }
+        }
+    }
+
+    pub fn update_watcher_git_exclusion(&self, root_id: &str, enabled: bool) {
+        if let Ok(watchers) = self.watchers.lock() {
+            if let Some(watcher) = watchers.get(root_id) {
+                if let Ok(mut filter) = watcher.filter.write() { filter.exclude_git_tracked = enabled; }
+                watcher.signal.changed();
+            }
+        }
+    }
+
+    fn is_current_watcher(&self, signal: &Arc<WatchSignal>) -> bool {
+        self.watchers.lock().ok().and_then(|watchers| watchers.get(&signal.root_id)
+            .map(|watcher| Arc::ptr_eq(&watcher.signal, signal))).unwrap_or(false)
     }
 
     pub fn remove_watcher(&self, root_id: &str) {
@@ -124,13 +168,21 @@ impl AppState {
             let mut interval = tokio::time::interval(Duration::from_secs(10));
             loop {
                 tokio::select! {
-                    Some(root_id)=receiver.recv()=>{
+                    Some(signal)=receiver.recv()=>{
+                        if !state.is_current_watcher(&signal) { continue; }
+                        let root_id = signal.root_id.clone();
                         if let Some(previous)=debounce.remove(&root_id){previous.abort();}
                         let delayed=state.clone();let id=root_id.clone();
                         let pending_watch_syncs = pending_watch_syncs.clone();
                         let handle=tokio::spawn(async move {
                             let wait=delayed.db.root(&id).await.map(|r|r.debounce_ms).unwrap_or(1200);
-                            tokio::time::sleep(Duration::from_millis(wait as u64)).await;
+                            let seen = loop {
+                                let seen = signal.generation();
+                                tokio::time::sleep(Duration::from_millis(wait as u64)).await;
+                                if signal.generation() == seen { break seen; }
+                            };
+                            signal.finish_debounce(seen);
+                            if !delayed.is_current_watcher(&signal) { return; }
                             let pending = pending_watch_syncs.clone();
                             tokio::spawn(async move {
                                 let inserted = pending
@@ -140,6 +192,7 @@ impl AppState {
                                 if !inserted {
                                     return;
                                 }
+                                let seen = signal.generation();
                                 loop {
                                     match delayed.sync.sync_now_if_idle(&id).await {
                                         Ok(Some(_)) => break,
@@ -152,6 +205,9 @@ impl AppState {
                                 }
                                 if let Ok(mut roots) = pending.lock() {
                                     roots.remove(&id);
+                                }
+                                if delayed.is_current_watcher(&signal) {
+                                    signal.requeue_if_changed(seen);
                                 }
                             });
                         });
@@ -166,7 +222,7 @@ impl AppState {
                             let retry_due=state.db.has_due_retry(&root.id).await.unwrap_or(false);
                             let due=retry_due||last_poll.get(&root.id).map(|last|now.duration_since(*last)>=Duration::from_secs(root.poll_interval_seconds.max(10) as u64)).unwrap_or(true);
                             if due {last_poll.insert(root.id.clone(),now);let sync=state.sync.clone();let id=root.id.clone();tokio::spawn(async move{if let Err(error)=sync.sync_now_if_idle(&id).await{tracing::debug!(root_id=%id,error=%error,"scheduled sync pass did not complete");}});}
-                            if let Err(error)=state.install_watcher(&root){tracing::warn!(root_id=%root.id,error=%error,"local watcher unavailable; periodic scans remain active");}
+                            if let Err(error)=state.install_watcher(&root).await{tracing::warn!(root_id=%root.id,error=%error,"local watcher unavailable; periodic scans remain active");}
                         }
                     }
                     else=>break,

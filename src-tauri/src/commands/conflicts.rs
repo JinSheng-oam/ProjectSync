@@ -41,6 +41,7 @@ pub async fn exclude_conflict_file(
     conflict_id: String,
 ) -> ApiResult<serde_json::Value> {
     api(async {
+        let _configuration = state.watcher_config.lock().await;
         let conflict = state
             .db
             .conflicts(Some(&conflict_id), None)
@@ -73,6 +74,7 @@ pub async fn exclude_conflict_file(
             });
             let _ = RuleEngine::compile(&rules)?;
             state.db.replace_rules(&root_id, &rules).await?;
+            state.update_watcher_rules(&root_id, &rules);
         }
         state.db.resolve_conflict_as(&conflict_id, "EXCLUDED").await?;
         Ok(serde_json::json!({
