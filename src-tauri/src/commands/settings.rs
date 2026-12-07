@@ -2,6 +2,14 @@ use super::*;
 use crate::domain::SyncAction;
 
 #[tauri::command]
+pub async fn notify_network_online(state: State<'_, AppState>) -> ApiResult<()> {
+    for root_id in state.sync.take_offline_roots() {
+        state.sync.schedule_sync(root_id);
+    }
+    Ok(())
+}
+
+#[tauri::command]
 pub async fn query_sync_history(
     state: State<'_, AppState>,
     keyword: Option<String>,

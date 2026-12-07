@@ -194,6 +194,11 @@ impl AppState {
                                 }
                                 let seen = signal.generation();
                                 loop {
+                                    if !delayed.is_current_watcher(&signal) { break; }
+                                    if let Some(wait) = delayed.sync.automatic_retry_delay(&id) {
+                                        tokio::time::sleep(wait.min(Duration::from_secs(10))).await;
+                                        continue;
+                                    }
                                     match delayed.sync.sync_now_if_idle(&id).await {
                                         Ok(Some(_)) => break,
                                         Ok(None) => tokio::time::sleep(Duration::from_secs(1)).await,
@@ -221,7 +226,7 @@ impl AppState {
                         for root in roots.into_iter().filter(|root|root.enabled){
                             let retry_due=state.db.has_due_retry(&root.id).await.unwrap_or(false);
                             let due=retry_due||last_poll.get(&root.id).map(|last|now.duration_since(*last)>=Duration::from_secs(root.poll_interval_seconds.max(10) as u64)).unwrap_or(true);
-                            if due {last_poll.insert(root.id.clone(),now);let sync=state.sync.clone();let id=root.id.clone();tokio::spawn(async move{if let Err(error)=sync.sync_now_if_idle(&id).await{tracing::debug!(root_id=%id,error=%error,"scheduled sync pass did not complete");}});}
+                            if due && state.sync.automatic_retry_delay(&root.id).is_none() {last_poll.insert(root.id.clone(),now);let sync=state.sync.clone();let id=root.id.clone();tokio::spawn(async move{if let Err(error)=sync.sync_now_if_idle(&id).await{tracing::debug!(root_id=%id,error=%error,"scheduled sync pass did not complete");}});}
                             if let Err(error)=state.install_watcher(&root).await{tracing::warn!(root_id=%root.id,error=%error,"local watcher unavailable; periodic scans remain active");}
                         }
                     }

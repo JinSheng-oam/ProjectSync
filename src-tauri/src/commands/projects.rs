@@ -84,6 +84,7 @@ pub async fn delete_sync_root(state: State<'_, AppState>, root_id: String) -> Ap
         let _configuration = state.watcher_config.lock().await;
         state.db.delete_root(&root_id).await?;
         state.sync.cancel_root(&root_id);
+        state.sync.clear_offline_backoff(&root_id);
         state.remove_watcher(&root_id);
         Ok(())
     }

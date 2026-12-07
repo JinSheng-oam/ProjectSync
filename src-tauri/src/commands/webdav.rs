@@ -179,6 +179,9 @@ pub async fn reprobe_webdav_account(
             .db
             .save_capabilities(&account_id, &capabilities, "ONLINE")
             .await?;
+        for root in state.db.roots().await?.into_iter().filter(|root| root.account_id == account_id && root.enabled) {
+            if state.sync.clear_offline_backoff(&root.id) { state.sync.schedule_sync(root.id); }
+        }
         Ok(capabilities)
     }
     .await)

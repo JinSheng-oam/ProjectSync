@@ -99,6 +99,13 @@ export function useSyncStore() {
     setTheme((prev) => (prev === 'dark' ? 'light' : 'dark'));
   }, []);
 
+  useEffect(() => {
+    if (!api.isTauri) return;
+    const onOnline = () => { void api.notifyNetworkOnline().catch((error: unknown) => console.error('Network recovery notification failed', error)); };
+    window.addEventListener('online', onOnline);
+    return () => window.removeEventListener('online', onOnline);
+  }, []);
+
   const refreshSlices = useCallback(async (slices: DataSlice[]) => {
     const results = await Promise.allSettled(slices.map(async (slice) => {
       const version = ++refreshVersions.current[slice];

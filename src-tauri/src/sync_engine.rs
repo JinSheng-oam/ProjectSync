@@ -7,6 +7,7 @@ mod conflict;
 mod binding;
 mod cleanup;
 mod metrics;
+mod backoff;
 pub(crate) use cleanup::{CleanupSelection, RemoteCleanupInventory, RemoteCleanupResult};
 
 use plan::{build_plan, preview_from_plan};
@@ -70,6 +71,7 @@ pub struct SyncCoordinator {
     root_locks: Arc<Mutex<HashMap<String, Arc<AsyncMutex<()>>>>>,
     root_cancellations: Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>,
     task_cancellations: Arc<Mutex<HashMap<String, Arc<ActiveTaskCancellation>>>>,
+    offline_backoff: Arc<Mutex<HashMap<String, backoff::OfflineBackoff>>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -149,7 +151,28 @@ impl SyncCoordinator {
             root_locks: Arc::new(Mutex::new(HashMap::new())),
             root_cancellations: Arc::new(Mutex::new(HashMap::new())),
             task_cancellations: Arc::new(Mutex::new(HashMap::new())),
+            offline_backoff: Arc::new(Mutex::new(HashMap::new())),
         }
+    }
+
+    pub fn automatic_retry_delay(&self, root_id: &str) -> Option<std::time::Duration> {
+        self.offline_backoff.lock().ok()?.get(root_id)?.remaining(Instant::now())
+    }
+
+    fn record_offline(&self, root_id: &str) {
+        if let Ok(mut states) = self.offline_backoff.lock() {
+            let now = Instant::now();
+            states.entry(root_id.to_owned()).and_modify(|state| state.failed_again(now))
+                .or_insert_with(|| backoff::OfflineBackoff::first_failure(now));
+        }
+    }
+
+    pub fn clear_offline_backoff(&self, root_id: &str) -> bool {
+        self.offline_backoff.lock().map(|mut states| states.remove(root_id).is_some()).unwrap_or(false)
+    }
+
+    pub fn take_offline_roots(&self) -> Vec<String> {
+        self.offline_backoff.lock().map(|mut states| states.drain().map(|(root, _)| root).collect()).unwrap_or_default()
     }
 
     fn lock_for(&self, root_id: &str) -> AppResult<Arc<AsyncMutex<()>>> {
@@ -341,6 +364,14 @@ impl SyncCoordinator {
                     .set_account_status(&root.account_id, account_status)
                     .await;
             }
+        }
+        let connection_failed = result.as_ref().is_err_and(|error| error.code == "DAV_CONNECTION_FAILED")
+            || (result.is_ok() && summary.failed > 0
+                && self.db.account(&root.account_id).await.is_ok_and(|account| account.status == "OFFLINE"));
+        if connection_failed {
+            self.record_offline(root_id);
+        } else if result.is_ok() {
+            self.clear_offline_backoff(root_id);
         }
         let current_root = self.db.root(root_id).await.ok();
         let has_conflicts = self

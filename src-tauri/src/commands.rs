@@ -77,6 +77,7 @@ pub fn register_commands(builder: tauri::Builder<tauri::Wry>) -> tauri::Builder<
         conflicts::refine_ai_merge,
         conflicts::apply_ai_merge,
         settings::query_sync_history,
+        settings::notify_network_online,
         settings::export_diagnostics,
         settings::backup_database,
         settings::get_app_settings,

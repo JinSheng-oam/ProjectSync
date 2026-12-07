@@ -55,6 +55,12 @@ let mockAppSettings: AppSettingsDto = {
 export const api = {
   isTauri: isTauriEnv,
 
+  async notifyNetworkOnline(): Promise<void> {
+    if (!isTauriEnv) return;
+    const { invoke } = await import('@tauri-apps/api/core');
+    return invoke('notify_network_online');
+  },
+
   async listSyncRoots(): Promise<SyncRootDto[]> {
     if (isTauriEnv) {
       const { invoke } = await import('@tauri-apps/api/core');
