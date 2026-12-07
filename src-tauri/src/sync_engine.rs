@@ -26,8 +26,7 @@ use crate::{
     },
     filesystem::{
         atomic_replace_if_unchanged_async, atomic_install_new_async, copy_to_trash_async, ensure_safe_parent_async, hash_file_async, move_to_trash_if_unchanged_async, scan_local_async,
-        scan_local_cached_excluding_async, is_generated_conflict_copy,
-        move_generated_conflict_copies_to_trash_async, RuleEngine,
+        scan_local_and_clean_async, scan_local_cached_excluding_async, is_generated_conflict_copy, RuleEngine,
     },
     security::{normalize_remote_path, path_key, unix_ms, validate_relative_path},
     storage::Database,
@@ -413,16 +412,6 @@ impl SyncCoordinator {
             );
         }
         let rules = self.db.rules(&root.id).await?;
-        let cleaned_conflict_copies = move_generated_conflict_copies_to_trash_async(
-            &root.local_path, &self.data_dir, &root.id, &rules, &git_tracked_paths,
-        ).await?;
-        if cleaned_conflict_copies > 0 {
-            tracing::info!(
-                root_id = %root.id,
-                count = cleaned_conflict_copies,
-                "moved generated conflict copies out of the synchronized folder"
-            );
-        }
         let capabilities = account.capabilities.unwrap_or_else(unsafe_capabilities);
         let old_baseline = self.db.baselines(&root.id).await?;
         let rule_engine = RuleEngine::compile(&rules)?;
@@ -449,12 +438,18 @@ impl SyncCoordinator {
             .await?;
         self.db.set_root_status(&root.id, "SCANNING_LOCAL").await?;
         observation.begin_local_scan();
-        let local = scan_local_cached_excluding_async(
+        let (local, cleaned_conflict_copies) = scan_local_and_clean_async(
             &root.local_path,
             &rules,
             &old_baseline,
             &git_tracked_paths,
+            &self.data_dir,
+            &root.id,
         ).await?;
+        if cleaned_conflict_copies > 0 {
+            tracing::info!(root_id = %root.id, count = cleaned_conflict_copies,
+                "moved generated conflict copies out of the synchronized folder");
+        }
         observation.local_files(local.len());
         self.ensure_sync_active(&root.id).await?;
         self.db.set_root_status(&root.id, "SCANNING_REMOTE").await?;
@@ -506,7 +501,39 @@ impl SyncCoordinator {
         let mut transfer_jobs = Vec::new();
         let mut local_recycle = Vec::new();
         let mut pending_downloads = Vec::new();
+        let cancellation = self.cancellation_for(&root.id)?;
         for item in plan {
+            // Unchanged entries require no database or filesystem mutation.
+            // Check the cancellation flag while avoiding a root query per file.
+            if item.action == SyncAction::Skip {
+                if cancellation.load(Ordering::Acquire) {
+                    return Err(AppError::new("SYNC_INTERRUPTED", "同步已按要求停止"));
+                }
+                summary.skipped += 1;
+                continue;
+            }
+            if item.action == SyncAction::MarkClean {
+                let key = path_key(&item.path);
+                let equivalent = line_ending_equivalent.contains(&key);
+                if let (Some(local), Some(remote), Some(base)) = (
+                    item.local.as_ref(), item.remote.as_ref(), baseline_by_key.get(key.as_str()),
+                ) {
+                    if !pending_paths.contains(&key)
+                        && base.baseline_state == "PRESENT"
+                        && base.base_hash.as_deref() == Some(local.hash.as_str())
+                        && base.base_remote_hash.as_deref() == Some(remote.hash.as_str())
+                        && base.base_size == local.size
+                        && base.base_mtime_ms == local.mtime_ns / 1_000_000
+                        && (base.sync_state == "LINE_ENDINGS_EQUIVALENT") == equivalent
+                    {
+                        if cancellation.load(Ordering::Acquire) {
+                            return Err(AppError::new("SYNC_INTERRUPTED", "同步已按要求停止"));
+                        }
+                        summary.skipped += 1;
+                        continue;
+                    }
+                }
+            }
             self.ensure_sync_active(&root.id).await?;
             if item.action == SyncAction::MoveLocalToTrash {
                 local_recycle.push(item);
@@ -552,21 +579,6 @@ impl SyncCoordinator {
                 SyncAction::MarkClean => {
                     let key = path_key(&item.path);
                     let equivalent = line_ending_equivalent.contains(&key);
-                    if let (Some(local), Some(remote), Some(base)) = (
-                        item.local.as_ref(), item.remote.as_ref(), baseline_by_key.get(key.as_str()),
-                    ) {
-                        if !pending_paths.contains(&key)
-                            && base.baseline_state == "PRESENT"
-                            && base.base_hash.as_deref() == Some(local.hash.as_str())
-                            && base.base_remote_hash.as_deref() == Some(remote.hash.as_str())
-                            && base.base_size == local.size
-                            && base.base_mtime_ms == local.mtime_ns / 1_000_000
-                            && (base.sync_state == "LINE_ENDINGS_EQUIVALENT") == equivalent
-                        {
-                            summary.skipped += 1;
-                            continue;
-                        }
-                    }
                     let hash = item
                         .local
                         .as_ref()

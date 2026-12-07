@@ -141,6 +141,25 @@ pub async fn scan_local_cached_excluding_async(
         .map_err(|error| AppError::new("LOCAL_SCAN_FAILED", format!("本地扫描任务失败：{error}")))?
 }
 
+pub async fn scan_local_and_clean_async(
+    root: &Path,
+    rules: &[SyncRuleDto],
+    cache: &[crate::domain::BaselineEntry],
+    excluded_paths: &HashSet<String>,
+    data_dir: &Path,
+    root_id: &str,
+) -> AppResult<(Vec<LocalEntry>, usize)> {
+    let root = root.to_owned();
+    let rules = rules.to_vec();
+    let cache = cache.to_vec();
+    let excluded_paths = excluded_paths.clone();
+    let data_dir = data_dir.to_owned();
+    let root_id = root_id.to_owned();
+    tokio::task::spawn_blocking(move || {
+        scan_local_inner(&root, &rules, &cache, &excluded_paths, Some((&data_dir, &root_id)))
+    }).await.map_err(|error| AppError::new("LOCAL_SCAN_FAILED", format!("本地扫描任务失败：{error}")))?
+}
+
 #[cfg(all(test, windows))]
 pub fn scan_local_cached(
     root: &Path,
@@ -156,6 +175,16 @@ pub fn scan_local_cached_excluding(
     cache: &[crate::domain::BaselineEntry],
     excluded_paths: &HashSet<String>,
 ) -> AppResult<Vec<LocalEntry>> {
+    scan_local_inner(root, rules, cache, excluded_paths, None).map(|(entries, _)| entries)
+}
+
+fn scan_local_inner(
+    root: &Path,
+    rules: &[SyncRuleDto],
+    cache: &[crate::domain::BaselineEntry],
+    excluded_paths: &HashSet<String>,
+    cleanup: Option<(&Path, &str)>,
+) -> AppResult<(Vec<LocalEntry>, usize)> {
     let rule_engine = RuleEngine::compile(rules)?;
     let cache = cache
         .iter()
@@ -167,7 +196,18 @@ pub fn scan_local_cached_excluding(
         })
         .collect::<std::collections::HashMap<_, _>>();
     let mut entries = Vec::new();
-    walk_local_files(root, &[&rule_engine], excluded_paths, |relative, key, absolute, meta| {
+    let mut cleaned = 0;
+    let mut clean_copy = |canonical_root: &Path, relative: &str| -> AppResult<()> {
+        if let Some((data_dir, root_id)) = cleanup {
+            let target = ensure_safe_parent(canonical_root, relative)?;
+            move_to_trash(data_dir, root_id, relative, &target)?;
+            cleaned += 1;
+        }
+        Ok(())
+    };
+    let handler: Option<&mut dyn FnMut(&Path, &str) -> AppResult<()>> =
+        cleanup.map(|_| &mut clean_copy as &mut dyn FnMut(&Path, &str) -> AppResult<()>);
+    walk_local_files(root, &[&rule_engine], excluded_paths, handler, |relative, key, absolute, meta| {
         let modified = meta
             .modified()
             .ok()
@@ -190,7 +230,7 @@ pub fn scan_local_cached_excluding(
         });
         Ok(())
     })?;
-    Ok(entries)
+    Ok((entries, cleaned))
 }
 
 pub async fn preview_local_rule_impact(
@@ -207,7 +247,7 @@ pub async fn preview_local_rule_impact(
             newly_excluded: Vec::new(),
             unchanged: 0,
         };
-        walk_local_files(&root, &[&old, &new], &excluded_paths, |path, _, _, _| {
+        walk_local_files(&root, &[&old, &new], &excluded_paths, None, |path, _, _, _| {
             match (old.includes(&path), new.includes(&path)) {
                 (false, true) => impact.newly_included.push(path),
                 (true, false) => impact.newly_excluded.push(path),
@@ -251,6 +291,7 @@ fn walk_local_files(
     root: &Path,
     engines: &[&RuleEngine],
     excluded_paths: &HashSet<String>,
+    mut clean_generated: Option<&mut dyn FnMut(&Path, &str) -> AppResult<()>>,
     mut visit: impl FnMut(String, String, &Path, fs::Metadata) -> AppResult<()>,
 ) -> AppResult<()> {
     let root = fs::canonicalize(root)
@@ -290,10 +331,15 @@ fn walk_local_files(
                 && engine.may_include_at_or_below(&relative)
         })
             || excluded_paths.contains(&path_key(&relative))
-            || (file_type.is_file() && is_generated_conflict_copy(&relative))
         {
             if file_type.is_dir() && !file_type.is_symlink() {
                 walker.skip_current_dir();
+            }
+            continue;
+        }
+        if file_type.is_file() && is_generated_conflict_copy(&relative) {
+            if engines.iter().any(|engine| engine.includes(&relative)) {
+                if let Some(clean) = clean_generated.as_mut() { clean(&root, &relative)?; }
             }
             continue;
         }
@@ -462,76 +508,6 @@ pub fn is_generated_conflict_copy(relative_path: &str) -> bool {
         && token.chars().all(|value| value.is_ascii_hexdigit())
 }
 
-fn move_generated_conflict_copies_to_trash(
-    root: &Path,
-    data_dir: &Path,
-    root_id: &str,
-    rules: &[SyncRuleDto],
-    excluded_paths: &HashSet<String>,
-) -> AppResult<usize> {
-    let root = fs::canonicalize(root).map_err(|error| {
-        AppError::new(
-            "LOCAL_ROOT_INVALID",
-            format!("无法访问本地同步目录：{error}"),
-        )
-    })?;
-    let engine = RuleEngine::compile(rules)?;
-    let mut moved = 0;
-    let mut walker = WalkDir::new(&root).follow_links(false).into_iter();
-    while let Some(walk) = walker.next() {
-        let entry = walk.map_err(|error| {
-            AppError::new(
-                "SCAN_INCOMPLETE",
-                format!("清理冲突副本时扫描目录失败：{error}"),
-            )
-        })?;
-        if entry.depth() == 0 {
-            continue;
-        }
-        let relative = relative_scan_path(entry.path().strip_prefix(&root).map_err(|_| {
-            AppError::new("LOCAL_PATH_INVALID", "冲突副本路径越过同步根目录")
-        })?);
-        let kind = entry.file_type();
-        if kind.is_dir() {
-            if engine.is_excluded(&relative, true)
-                || !engine.may_include_at_or_below(&relative)
-                || is_reparse_point(&fs::symlink_metadata(entry.path())?)
-            {
-                walker.skip_current_dir();
-            }
-            continue;
-        }
-        if !kind.is_file()
-            || !is_generated_conflict_copy(&relative)
-            || !engine.includes(&relative)
-            || excluded_paths.contains(&path_key(&relative))
-        {
-            continue;
-        }
-        let target = ensure_safe_parent(&root, &relative)?;
-        move_to_trash(data_dir, root_id, &relative, &target)?;
-        moved += 1;
-    }
-    Ok(moved)
-}
-
-pub async fn move_generated_conflict_copies_to_trash_async(
-    root: &Path,
-    data_dir: &Path,
-    root_id: &str,
-    rules: &[SyncRuleDto],
-    excluded_paths: &HashSet<String>,
-) -> AppResult<usize> {
-    let rules = rules.to_vec();
-    let excluded_paths = excluded_paths.clone();
-    let root = root.to_owned();
-    let data_dir = data_dir.to_owned();
-    let root_id = root_id.to_owned();
-    tokio::task::spawn_blocking(move || move_generated_conflict_copies_to_trash(&root, &data_dir, &root_id, &rules, &excluded_paths))
-        .await
-        .map_err(|error| AppError::new("LOCAL_TRASH_FAILED", format!("历史冲突副本整理失败：{error}")))?
-}
-
 #[test]
 fn conflict_copy_cleanup_respects_project_scope() {
     let base = std::env::temp_dir().join(format!("projectsync-cleanup-{}", uuid::Uuid::new_v4()));
@@ -550,7 +526,14 @@ fn conflict_copy_cleanup_respects_project_scope() {
     use crate::domain::RuleType::{Exclude, Include};
     let rules = [rule(Include, "docs/**"), rule(Exclude, "docs/excluded/**")];
     let excluded = HashSet::from([path_key(&kept[2])]);
-    assert_eq!(move_generated_conflict_copies_to_trash(&root, &base, "r", &rules, &excluded).unwrap(), 1);
+    fs::write(root.join("docs/current.md"), "current").unwrap();
+    let (preview, preview_cleaned) = scan_local_inner(&root, &rules, &[], &excluded, None).unwrap();
+    assert_eq!(preview_cleaned, 0);
+    assert_eq!(preview.len(), 1);
+    assert!(root.join(&cleaned).exists());
+    let (entries, cleaned_count) = scan_local_inner(&root, &rules, &[], &excluded, Some((&base, "r"))).unwrap();
+    assert_eq!(cleaned_count, 1);
+    assert_eq!(entries.iter().map(|entry| entry.relative_path.as_str()).collect::<Vec<_>>(), ["docs/current.md"]);
     assert!(!root.join(cleaned).exists());
     assert!(kept.iter().all(|path| root.join(path).exists()));
     fs::remove_dir_all(base).unwrap();
