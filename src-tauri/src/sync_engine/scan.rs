@@ -263,134 +263,148 @@ pub(super) async fn scan_remote(
     let mut entries = Vec::new();
     let mut case_names = HashMap::<String, String>::new();
     let prefix = format!("{}/", root_path.trim_end_matches('/'));
-    while let Some(directory) = directories.pop() {
-        if !visited.insert(directory.clone()) {
-            continue;
+    while !directories.is_empty() {
+        let mut batch = Vec::new();
+        while batch.len() < 4 {
+            let Some(directory) = directories.pop() else { break; };
+            if visited.insert(directory.clone()) { batch.push(directory); }
         }
-        let props = client.propfind(&directory, 1).await.map_err(|error| {
-            if directory != root_path && error.code == "DAV_NOT_FOUND" {
-                AppError::retryable("SCAN_INCOMPLETE", "扫描期间远端子目录已变化，请重新扫描。")
-            } else {
-                error
-            }
-        })?;
-        let mut downloads = Vec::new();
-        for prop in props {
-            let dav_path = href_to_dav_path(client, &prop.path, &directory)?;
-            if dav_path == directory || dav_path == format!("{}/", directory.trim_end_matches('/'))
-            {
-                continue;
-            }
-            let relative = dav_path.strip_prefix(prefix.as_str()).ok_or_else(|| {
-                AppError::new(
-                    "DAV_INVALID_RESPONSE",
-                    "PROPFIND 返回了同步根目录之外的文件",
-                )
+        let mut requests = futures_util::stream::iter(batch)
+            .map(|directory| async move {
+                let result = client.propfind(&directory, 1).await;
+                (directory, result)
+            })
+            .buffer_unordered(4);
+        let mut listings = Vec::new();
+        while let Some((directory, result)) = requests.next().await {
+            let props = result.map_err(|error| {
+                if directory != root_path && error.code == "DAV_NOT_FOUND" {
+                    AppError::retryable("SCAN_INCOMPLETE", "扫描期间远端子目录已变化，请重新扫描。")
+                } else {
+                    error
+                }
             })?;
-            let relative = relative.trim_end_matches('/');
-            if relative
-                .split('/')
-                .any(|part| part.eq_ignore_ascii_case(".projectsync"))
-            {
-                continue;
-            }
-            if prop.is_collection {
-                if !rule_engine.is_excluded(relative, true)
-                    && rule_engine.may_include_at_or_below(relative)
-                {
-                    validate_relative_path(relative)?;
-                    directories.push(dav_path);
-                }
-                continue;
-            }
-            let relative = validate_relative_path(relative)?;
-            if is_generated_conflict_copy(&relative) {
-                continue;
-            }
-            let key = path_key(&relative);
-            if excluded_paths.contains(&key) {
-                continue;
-            }
-            if !rule_engine.includes(&relative) {
-                continue;
-            }
-            if let Some(previous) = case_names.insert(key.clone(), relative.clone()) {
-                return Err(AppError::new(
-                    "CASE_COLLISION",
-                    format!("远端路径在 Windows 上大小写冲突：{previous} / {relative}"),
-                ));
-            }
-            let cached = cache_by_path
-                .get(&key)
-                .copied()
-                .filter(|old| can_reuse_remote_hash(old, prop.etag.as_deref(), prop.size, strong_etag_verified));
-            let entry = RemoteEntry {
-                relative_path: relative,
-                path_key: key,
-                hash: cached.and_then(|old| old.remote_hash.clone()).unwrap_or_default(),
-                size: prop.size,
-                modified_at: prop.modified_at,
-                etag: prop.etag,
-                is_collection: false,
-            };
-            if cached.is_some() {
-                entries.push(entry);
-            } else {
-                downloads.push((dav_path, entry));
-            }
+            listings.push((directory, props));
         }
-        if !downloads.is_empty() {
-            let mut jobs = futures_util::stream::iter(downloads)
-                .map(|(dav_path, mut entry)| async move {
-                    let reserve = content_cache.is_some_and(|cache| {
-                        strong_etag_verified
-                            && entry.etag.as_deref().is_some_and(crate::webdav::is_strong_etag)
-                            && cache.reserve(entry.size)
-                    });
-                    let result = if reserve {
-                        let contents = client.get_bytes_limited(&dav_path, entry.size as usize).await;
-                        match contents {
-                            Ok((bytes, etag)) if bytes.len() as u64 == entry.size => {
-                                let hash = blake3::hash(&bytes).to_hex().to_string();
-                                Ok((bytes.len() as u64, hash, etag, Some(bytes)))
-                            }
-                            Ok(_) => Err(AppError::retryable("SCAN_INCOMPLETE", "扫描期间远端文件大小已变化，请重新扫描。")),
-                            Err(error) if error.code == "DAV_FILE_TOO_LARGE" =>
-                                Err(AppError::retryable("SCAN_INCOMPLETE", "扫描期间远端文件大小已变化，请重新扫描。")),
-                            Err(error) => Err(error),
-                        }
-                    } else {
-                        client.hash_resource(&dav_path).await.map(|(size, hash, etag)| (size, hash, etag, None))
-                    };
-                    if reserve && result.is_err() { content_cache.unwrap().release(entry.size); }
-                    let (size, hash, etag, bytes) = result.map_err(|error| {
-                        if error.code == "DAV_NOT_FOUND" {
-                            AppError::retryable("SCAN_INCOMPLETE", "扫描期间远端文件已变化，请重新扫描。")
-                        } else {
-                            error
-                        }
-                    })?;
-                    if let Err(error) = super::remote_files::verify_snapshot_etag(entry.etag.as_deref(), etag.as_deref()) {
-                        if reserve { content_cache.unwrap().release(entry.size); }
-                        return Err(error);
+        for (directory, props) in listings {
+            let mut downloads = Vec::new();
+            for prop in props {
+                let dav_path = href_to_dav_path(client, &prop.path, &directory)?;
+                if dav_path == directory || dav_path == format!("{}/", directory.trim_end_matches('/'))
+                {
+                    continue;
+                }
+                let relative = dav_path.strip_prefix(prefix.as_str()).ok_or_else(|| {
+                    AppError::new(
+                        "DAV_INVALID_RESPONSE",
+                        "PROPFIND 返回了同步根目录之外的文件",
+                    )
+                })?;
+                let relative = relative.trim_end_matches('/');
+                if relative
+                    .split('/')
+                    .any(|part| part.eq_ignore_ascii_case(".projectsync"))
+                {
+                    continue;
+                }
+                if prop.is_collection {
+                    if !rule_engine.is_excluded(relative, true)
+                        && rule_engine.may_include_at_or_below(relative)
+                    {
+                        validate_relative_path(relative)?;
+                        directories.push(dav_path);
                     }
-                    entry.size = size;
-                    entry.hash = hash;
-                    if let Some(bytes) = bytes { content_cache.unwrap().insert(&entry, bytes); }
-                    Ok::<_, AppError>(entry)
-                })
-                .buffer_unordered(4);
-            let mut failure = None;
-            while let Some(result) = jobs.next().await {
-                match result {
-                    Ok(entry) => entries.push(entry),
-                    Err(error) => {
-                        failure.get_or_insert(error);
-                    }
+                    continue;
+                }
+                let relative = validate_relative_path(relative)?;
+                if is_generated_conflict_copy(&relative) {
+                    continue;
+                }
+                let key = path_key(&relative);
+                if excluded_paths.contains(&key) {
+                    continue;
+                }
+                if !rule_engine.includes(&relative) {
+                    continue;
+                }
+                if let Some(previous) = case_names.insert(key.clone(), relative.clone()) {
+                    return Err(AppError::new(
+                        "CASE_COLLISION",
+                        format!("远端路径在 Windows 上大小写冲突：{previous} / {relative}"),
+                    ));
+                }
+                let cached = cache_by_path
+                    .get(&key)
+                    .copied()
+                    .filter(|old| can_reuse_remote_hash(old, prop.etag.as_deref(), prop.size, strong_etag_verified));
+                let entry = RemoteEntry {
+                    relative_path: relative,
+                    path_key: key,
+                    hash: cached.and_then(|old| old.remote_hash.clone()).unwrap_or_default(),
+                    size: prop.size,
+                    modified_at: prop.modified_at,
+                    etag: prop.etag,
+                    is_collection: false,
+                };
+                if cached.is_some() {
+                    entries.push(entry);
+                } else {
+                    downloads.push((dav_path, entry));
                 }
             }
-            if let Some(error) = failure {
-                return Err(error);
+            if !downloads.is_empty() {
+                let mut jobs = futures_util::stream::iter(downloads)
+                    .map(|(dav_path, mut entry)| async move {
+                        let reserve = content_cache.is_some_and(|cache| {
+                            strong_etag_verified
+                                && entry.etag.as_deref().is_some_and(crate::webdav::is_strong_etag)
+                                && cache.reserve(entry.size)
+                        });
+                        let result = if reserve {
+                            let contents = client.get_bytes_limited(&dav_path, entry.size as usize).await;
+                            match contents {
+                                Ok((bytes, etag)) if bytes.len() as u64 == entry.size => {
+                                    let hash = blake3::hash(&bytes).to_hex().to_string();
+                                    Ok((bytes.len() as u64, hash, etag, Some(bytes)))
+                                }
+                                Ok(_) => Err(AppError::retryable("SCAN_INCOMPLETE", "扫描期间远端文件大小已变化，请重新扫描。")),
+                                Err(error) if error.code == "DAV_FILE_TOO_LARGE" =>
+                                    Err(AppError::retryable("SCAN_INCOMPLETE", "扫描期间远端文件大小已变化，请重新扫描。")),
+                                Err(error) => Err(error),
+                            }
+                        } else {
+                            client.hash_resource(&dav_path).await.map(|(size, hash, etag)| (size, hash, etag, None))
+                        };
+                        if reserve && result.is_err() { content_cache.unwrap().release(entry.size); }
+                        let (size, hash, etag, bytes) = result.map_err(|error| {
+                            if error.code == "DAV_NOT_FOUND" {
+                                AppError::retryable("SCAN_INCOMPLETE", "扫描期间远端文件已变化，请重新扫描。")
+                            } else {
+                                error
+                            }
+                        })?;
+                        if let Err(error) = super::remote_files::verify_snapshot_etag(entry.etag.as_deref(), etag.as_deref()) {
+                            if reserve { content_cache.unwrap().release(entry.size); }
+                            return Err(error);
+                        }
+                        entry.size = size;
+                        entry.hash = hash;
+                        if let Some(bytes) = bytes { content_cache.unwrap().insert(&entry, bytes); }
+                        Ok::<_, AppError>(entry)
+                    })
+                    .buffer_unordered(4);
+                let mut failure = None;
+                while let Some(result) = jobs.next().await {
+                    match result {
+                        Ok(entry) => entries.push(entry),
+                        Err(error) => {
+                            failure.get_or_insert(error);
+                        }
+                    }
+                }
+                if let Some(error) = failure {
+                    return Err(error);
+                }
             }
         }
     }

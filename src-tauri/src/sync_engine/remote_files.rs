@@ -476,6 +476,17 @@ async fn digest_verification_avoids_get_only_for_a_matching_server_digest() {
     let changed = client.propfind("/cached.txt", 0).await.unwrap();
     assert_eq!(super::transfer::confirm_download_version(&scanned[0], &changed[0]).unwrap_err().code, "DAV_PRECONDITION_FAILED");
 
+    for path in ["/parallel-a", "/parallel-b", "/parallel-c", "/parallel-d", "/parallel-e"] {
+        client.ensure_collection(path).await.unwrap();
+    }
+    let include_parallel = SyncRuleDto {
+        id: None, rule_type: crate::domain::RuleType::Include, pattern: "parallel-*/**".into(),
+        priority: 0, enabled: true,
+    };
+    assert!(scan_remote(&client, "/", &[include_parallel], &[], &HashSet::new(), true, None).await.unwrap().is_empty());
+    let concurrency: serde_json::Value = serde_json::from_slice(&client.get_bytes("/_parallel_counts").await.unwrap()).unwrap();
+    assert!((2..=4).contains(&concurrency["maximum"].as_u64().unwrap()));
+
     for path in ["/rollback", "/rollback-race"] {
         let before = client.traffic_snapshot();
         client.put_file(&original.0, path, PutCondition::CreateOnly).await.unwrap();

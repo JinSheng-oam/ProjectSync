@@ -6,6 +6,8 @@ const contents = Buffer.alloc(1024 * 1024 + 7, 0x61);
 const digest = crypto.createHash('sha256').update(contents).digest('base64');
 const wrongDigest = Buffer.alloc(32).toString('base64');
 const counts = { good: 0, bad: 0, corrupt: 0, mismatch: 0 };
+let activeParallelListings = 0;
+let maximumParallelListings = 0;
 const files = new Map();
 const directories = new Set(['/', '/unreadable']);
 const etagFor = (data) => `"${crypto.createHash('sha256').update(data).digest('hex')}"`;
@@ -23,6 +25,10 @@ const server = http.createServer((req, res) => {
     if (req.method === 'GET' && path === '/_counts') {
       res.writeHead(200, { 'Content-Type': 'application/json' });
       return res.end(JSON.stringify(counts));
+    }
+    if (req.method === 'GET' && path === '/_parallel_counts') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      return res.end(JSON.stringify({ maximum: maximumParallelListings }));
     }
     if (req.method === 'GET' && path === '/chunked') {
       res.writeHead(200);
@@ -77,8 +83,16 @@ const server = http.createServer((req, res) => {
         for (const [file, data] of files) if (parentOf(file) === path) entries.push(xmlEntry(file, false, data));
       }
       const body = `<d:multistatus xmlns:d="DAV:">${entries.join('')}</d:multistatus>`;
-      res.writeHead(207, { 'Content-Type': 'application/xml', 'Content-Length': Buffer.byteLength(body) });
-      return res.end(body);
+      const send = () => {
+        res.writeHead(207, { 'Content-Type': 'application/xml', 'Content-Length': Buffer.byteLength(body) });
+        res.end(body);
+      };
+      if (path.startsWith('/parallel-')) {
+        activeParallelListings++;
+        maximumParallelListings = Math.max(maximumParallelListings, activeParallelListings);
+        return setTimeout(() => { activeParallelListings--; send(); }, 80);
+      }
+      return send();
     }
     if (req.method === 'PUT') {
       const current = files.get(path);
