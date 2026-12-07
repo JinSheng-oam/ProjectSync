@@ -22,6 +22,21 @@ pub async fn clean_history_records(
 }
 
 #[tauri::command]
+pub async fn list_local_backup_roots(state: State<'_, AppState>) -> ApiResult<Vec<crate::sync_engine::LocalBackupRoot>> {
+    api(state.sync.list_local_backup_roots().await)
+}
+
+#[tauri::command]
+pub async fn list_local_backups(state: State<'_, AppState>, root_id: String, offset: usize) -> ApiResult<crate::sync_engine::LocalBackupInventory> {
+    api(state.sync.list_local_backups(&root_id, offset).await)
+}
+
+#[tauri::command]
+pub async fn clean_local_backups(state: State<'_, AppState>, root_id: String, items: Vec<crate::sync_engine::LocalBackupSelection>) -> ApiResult<crate::sync_engine::LocalBackupResult> {
+    api(state.sync.clean_local_backups(&root_id, items).await)
+}
+
+#[tauri::command]
 pub async fn query_sync_history(
     state: State<'_, AppState>,
     keyword: Option<String>,

@@ -10,6 +10,18 @@ fn validate_cutoff(before: i64) -> AppResult<()> {
 }
 
 impl Database {
+    pub async fn backup_references(&self) -> AppResult<Vec<String>> {
+        Ok(sqlx::query_scalar("SELECT trash_path FROM sync_tombstones WHERE trash_path IS NOT NULL")
+            .fetch_all(&self.pool).await?)
+    }
+
+    pub async fn backup_root_names(&self) -> AppResult<std::collections::HashMap<String, (String, bool)>> {
+        let rows = sqlx::query("SELECT id,name,deleted_at FROM sync_roots").fetch_all(&self.pool).await?;
+        Ok(rows.into_iter().map(|row| (
+            row.get("id"), (row.get("name"), row.get::<Option<i64>, _>("deleted_at").is_some())
+        )).collect())
+    }
+
     pub async fn preview_history_cleanup(&self, days: u32) -> AppResult<HistoryCleanupDto> {
         if !(30..=3650).contains(&days) {
             return Err(AppError::new("CLEANUP_RANGE_INVALID", "请选择 30 天到 10 年的保留时间"));

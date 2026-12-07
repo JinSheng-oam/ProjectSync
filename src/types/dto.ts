@@ -241,6 +241,16 @@ export interface RemoteCleanupResult {
   failures: [string, string][];
 }
 
+export interface LocalBackupRoot { id: string; name: string; }
+export interface LocalBackupSelection { path: string; size: number; modifiedNs: string; }
+export interface LocalBackupItem extends LocalBackupSelection {
+  displayPath: string;
+  createdAt: number;
+  protected: boolean;
+}
+export interface LocalBackupInventory { files: LocalBackupItem[]; truncated: boolean; }
+export interface LocalBackupResult { removed: string[]; failures: [string, string][]; }
+
 export interface RemoteEntryDto {
   path: string;
   name: string;

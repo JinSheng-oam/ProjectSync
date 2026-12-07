@@ -8,6 +8,8 @@ mod binding;
 mod cleanup;
 mod metrics;
 mod backoff;
+mod local_cleanup;
+pub(crate) use local_cleanup::{LocalBackupInventory, LocalBackupResult, LocalBackupRoot, LocalBackupSelection};
 pub(crate) use cleanup::{CleanupSelection, RemoteCleanupInventory, RemoteCleanupResult};
 
 use plan::{build_plan, preview_from_plan};

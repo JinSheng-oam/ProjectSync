@@ -15,6 +15,10 @@ import type {
   RemoteCleanupInventory,
   RemoteCleanupItem,
   RemoteCleanupResult,
+  LocalBackupRoot,
+  LocalBackupSelection,
+  LocalBackupInventory,
+  LocalBackupResult,
   RemoteEntryDto,
   RuleImpactDto,
   AiSettingsDto,
@@ -427,6 +431,24 @@ export const api = {
     if (!isTauriEnv) throw new Error('远端清理仅在桌面版可用');
     const { invoke } = await import('@tauri-apps/api/core');
     return invoke('clean_remote_backups', { rootId, items });
+  },
+
+  async listLocalBackupRoots(): Promise<LocalBackupRoot[]> {
+    if (!isTauriEnv) return [];
+    const { invoke } = await import('@tauri-apps/api/core');
+    return invoke('list_local_backup_roots');
+  },
+
+  async listLocalBackups(rootId: string, offset: number): Promise<LocalBackupInventory> {
+    if (!isTauriEnv) return { files: [], truncated: false };
+    const { invoke } = await import('@tauri-apps/api/core');
+    return invoke('list_local_backups', { rootId, offset });
+  },
+
+  async cleanLocalBackups(rootId: string, items: LocalBackupSelection[]): Promise<LocalBackupResult> {
+    if (!isTauriEnv) throw new Error('本地备份清理仅在桌面版可用');
+    const { invoke } = await import('@tauri-apps/api/core');
+    return invoke('clean_local_backups', { rootId, items });
   },
 
   async getAiSettings(): Promise<AiSettingsDto> {

@@ -4,6 +4,7 @@ import { Button } from '../../components/common/UIComponents';
 import { api } from '../../services/api';
 import { SyncRootDto } from '../../types/dto';
 import { RemoteBackupCleanup } from './RemoteBackupCleanup';
+import { LocalBackupCleanup } from './LocalBackupCleanup';
 import { HistoryMaintenance } from './HistoryMaintenance';
 import { AppUpdateSettings } from './AppUpdateSettings';
 import type { AppUpdateController } from './useAppUpdates';
@@ -152,6 +153,7 @@ export function SettingsView({ roots, onSaved, updates }: {
         <ToggleRow title="忽略远端删除提醒" description="隐藏因节点不支持安全删除而保留的文件提醒。同步日志仍保留，关闭后可重新查看和恢复。" checked={ignoreRemoteDeleteWarnings} onChange={setIgnoreRemoteDeleteWarnings} />
       </section>
       <RemoteBackupCleanup roots={roots} />
+      <LocalBackupCleanup />
       <HistoryMaintenance onSaved={onSaved} />
     </div>
   );

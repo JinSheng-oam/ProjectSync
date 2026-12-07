@@ -832,7 +832,7 @@ fn move_to_trash_checked(
     Ok(destination)
 }
 
-fn open_for_recycle(source: &Path) -> AppResult<File> {
+pub(crate) fn open_for_recycle(source: &Path) -> AppResult<File> {
     let mut options = OpenOptions::new();
     options.read(true);
     #[cfg(windows)]
@@ -860,7 +860,7 @@ fn open_for_recycle(source: &Path) -> AppResult<File> {
 }
 
 #[cfg(windows)]
-fn remove_recycled_source(file: &File, _source: &Path) -> std::io::Result<()> {
+pub(crate) fn remove_recycled_source(file: &File, _source: &Path) -> std::io::Result<()> {
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Storage::FileSystem::{
         FileDispositionInfo, SetFileInformationByHandle, FILE_DISPOSITION_INFO,
@@ -883,7 +883,7 @@ fn remove_recycled_source(file: &File, _source: &Path) -> std::io::Result<()> {
 }
 
 #[cfg(not(windows))]
-fn remove_recycled_source(_file: &File, source: &Path) -> std::io::Result<()> {
+pub(crate) fn remove_recycled_source(_file: &File, source: &Path) -> std::io::Result<()> {
     fs::remove_file(source)
 }
 
