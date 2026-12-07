@@ -11,6 +11,9 @@ mod tests {
             .await.unwrap();
         sqlx::migrate!("./migrations").run(&pool).await.unwrap();
         let db = Database { pool, path: PathBuf::new() };
+        let plan = sqlx::query("EXPLAIN QUERY PLAN SELECT h.id FROM sync_history h JOIN sync_roots r ON r.id=h.root_id ORDER BY h.created_at DESC,h.id DESC LIMIT 100")
+            .fetch_all(&db.pool).await.unwrap();
+        assert!(plan.iter().any(|row| row.get::<String, _>("detail").contains("idx_sync_history_time")));
         for id in ["r1", "r2"] {
             sqlx::query("INSERT INTO sync_roots(id,remote_project_id,account_id,name,local_path,remote_path,created_at,updated_at) VALUES (?,'remote','account',?,'C:/tmp',?,1,1)")
                 .bind(id).bind(id).bind(format!("/{id}")).execute(&db.pool).await.unwrap();
