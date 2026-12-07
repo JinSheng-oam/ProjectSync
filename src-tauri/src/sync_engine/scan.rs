@@ -2,6 +2,54 @@ use super::*;
 
 const LINE_ENDING_COMPARE_LIMIT: u64 = 8 * 1024 * 1024;
 const LINE_ENDING_COMPARE_CONCURRENCY: usize = 4;
+const MAX_SCAN_CACHE_BYTES: u64 = 8 * 1024 * 1024;
+const MAX_SCAN_CACHE_FILE: u64 = 1024 * 1024;
+
+/// A bounded, per-pass cache. It is populated only when the server's strong
+/// ETag semantics were verified, and never writes into the project directory.
+#[derive(Default)]
+pub(super) struct ScanContentCache {
+    reserved: std::sync::atomic::AtomicU64,
+    entries: Mutex<HashMap<String, CachedContent>>,
+}
+
+struct CachedContent {
+    etag: String,
+    hash: String,
+    content: Arc<Vec<u8>>,
+}
+
+impl ScanContentCache {
+    fn reserve(&self, size: u64) -> bool {
+        if size == 0 || size > MAX_SCAN_CACHE_FILE { return false; }
+        self.reserved.fetch_update(Ordering::AcqRel, Ordering::Acquire, |used| {
+            used.checked_add(size).filter(|total| *total <= MAX_SCAN_CACHE_BYTES)
+        }).is_ok()
+    }
+
+    fn release(&self, size: u64) {
+        self.reserved.fetch_sub(size, Ordering::AcqRel);
+    }
+
+    fn insert(&self, entry: &RemoteEntry, bytes: Vec<u8>) {
+        let Some(etag) = entry.etag.as_ref() else { self.release(entry.size); return; };
+        if let Ok(mut entries) = self.entries.lock() {
+            entries.insert(entry.path_key.clone(), CachedContent {
+                etag: etag.clone(), hash: entry.hash.clone(), content: Arc::new(bytes),
+            });
+        } else {
+            self.release(entry.size);
+        }
+    }
+
+    pub(super) fn take(&self, entry: &RemoteEntry) -> Option<Arc<Vec<u8>>> {
+        let cached = self.entries.lock().ok()?.remove(&entry.path_key)?;
+        self.release(cached.content.len() as u64);
+        (entry.etag.as_deref() == Some(cached.etag.as_str())
+            && entry.hash == cached.hash && entry.size == cached.content.len() as u64)
+            .then_some(cached.content)
+    }
+}
 
 fn line_ending_hashes(mut file: impl Read) -> AppResult<Option<(String, String)>> {
     let mut buffer = [0_u8; 128 * 1024];
@@ -202,6 +250,7 @@ pub(super) async fn scan_remote(
     cache: &[crate::domain::BaselineEntry],
     excluded_paths: &HashSet<String>,
     strong_etag_verified: bool,
+    content_cache: Option<&ScanContentCache>,
 ) -> AppResult<Vec<RemoteEntry>> {
     let root_path = normalize_remote_path(root_path)?;
     let rule_engine = RuleEngine::compile(rules)?;
@@ -293,16 +342,41 @@ pub(super) async fn scan_remote(
         if !downloads.is_empty() {
             let mut jobs = futures_util::stream::iter(downloads)
                 .map(|(dav_path, mut entry)| async move {
-                    let (size, hash, etag) = client.hash_resource(&dav_path).await.map_err(|error| {
+                    let reserve = content_cache.is_some_and(|cache| {
+                        strong_etag_verified
+                            && entry.etag.as_deref().is_some_and(crate::webdav::is_strong_etag)
+                            && cache.reserve(entry.size)
+                    });
+                    let result = if reserve {
+                        let contents = client.get_bytes_limited(&dav_path, entry.size as usize).await;
+                        match contents {
+                            Ok((bytes, etag)) if bytes.len() as u64 == entry.size => {
+                                let hash = blake3::hash(&bytes).to_hex().to_string();
+                                Ok((bytes.len() as u64, hash, etag, Some(bytes)))
+                            }
+                            Ok(_) => Err(AppError::retryable("SCAN_INCOMPLETE", "扫描期间远端文件大小已变化，请重新扫描。")),
+                            Err(error) if error.code == "DAV_FILE_TOO_LARGE" =>
+                                Err(AppError::retryable("SCAN_INCOMPLETE", "扫描期间远端文件大小已变化，请重新扫描。")),
+                            Err(error) => Err(error),
+                        }
+                    } else {
+                        client.hash_resource(&dav_path).await.map(|(size, hash, etag)| (size, hash, etag, None))
+                    };
+                    if reserve && result.is_err() { content_cache.unwrap().release(entry.size); }
+                    let (size, hash, etag, bytes) = result.map_err(|error| {
                         if error.code == "DAV_NOT_FOUND" {
                             AppError::retryable("SCAN_INCOMPLETE", "扫描期间远端文件已变化，请重新扫描。")
                         } else {
                             error
                         }
                     })?;
-                    super::remote_files::verify_snapshot_etag(entry.etag.as_deref(), etag.as_deref())?;
+                    if let Err(error) = super::remote_files::verify_snapshot_etag(entry.etag.as_deref(), etag.as_deref()) {
+                        if reserve { content_cache.unwrap().release(entry.size); }
+                        return Err(error);
+                    }
                     entry.size = size;
                     entry.hash = hash;
+                    if let Some(bytes) = bytes { content_cache.unwrap().insert(&entry, bytes); }
                     Ok::<_, AppError>(entry)
                 })
                 .buffer_unordered(4);
@@ -342,6 +416,28 @@ fn can_reuse_remote_hash(
 mod remote_hash_cache_tests {
     use super::*;
     use crate::domain::BaselineEntry;
+
+    #[test]
+    fn scan_content_cache_is_bounded_and_checks_the_exact_snapshot() {
+        let limits = ScanContentCache::default();
+        assert!(!limits.reserve(0));
+        assert!(!limits.reserve(MAX_SCAN_CACHE_FILE + 1));
+        for _ in 0..8 { assert!(limits.reserve(MAX_SCAN_CACHE_FILE)); }
+        assert!(!limits.reserve(1));
+        limits.release(MAX_SCAN_CACHE_FILE);
+        assert!(limits.reserve(1));
+
+        let cache = ScanContentCache::default();
+        let mut entry = RemoteEntry {
+            relative_path: "file.txt".into(), path_key: "file.txt".into(), hash: "hash".into(),
+            size: 3, modified_at: 0, etag: Some("\"v1\"".into()), is_collection: false,
+        };
+        assert!(cache.reserve(3));
+        cache.insert(&entry, b"abc".to_vec());
+        entry.etag = Some("\"v2\"".into());
+        assert!(cache.take(&entry).is_none());
+        assert_eq!(cache.reserved.load(Ordering::Acquire), 0);
+    }
 
     fn baseline(etag: Option<&str>) -> BaselineEntry {
         BaselineEntry {

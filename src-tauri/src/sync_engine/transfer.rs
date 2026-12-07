@@ -7,6 +7,48 @@ fn ensure_task_not_cancelled(cancellation: Option<&CancellationToken>) -> AppRes
     Ok(())
 }
 
+pub(super) async fn stage_download(
+    client: &WebDavClient,
+    remote_path: &str,
+    staging: &Path,
+    cached_content: Option<Arc<Vec<u8>>>,
+    progress: TransferProgress,
+    cancellation: Option<&CancellationToken>,
+) -> AppResult<u64> {
+    let Some(content) = cached_content else {
+        return client.get_to_file_cancellable(remote_path, staging, Some(progress), cancellation).await;
+    };
+    use tokio::io::AsyncWriteExt;
+    ensure_task_not_cancelled(cancellation)?;
+    let mut file = tokio::fs::File::create(staging).await
+        .map_err(|error| AppError::new("LOCAL_STAGING_FAILED", error.to_string()))?;
+    let mut total = 0u64;
+    for chunk in content.chunks(64 * 1024) {
+        if let Err(error) = ensure_task_not_cancelled(cancellation) {
+            // Wait for pending Windows filesystem work before the caller
+            // removes the temporary file.
+            file.flush().await.map_err(|error| AppError::new("LOCAL_STAGING_FAILED", error.to_string()))?;
+            return Err(error);
+        }
+        file.write_all(chunk).await
+            .map_err(|error| AppError::new("LOCAL_STAGING_FAILED", error.to_string()))?;
+        total += chunk.len() as u64;
+        progress(total);
+    }
+    file.flush().await.map_err(|error| AppError::new("LOCAL_STAGING_FAILED", error.to_string()))?;
+    file.sync_all().await.map_err(|error| AppError::new("LOCAL_STAGING_FAILED", error.to_string()))?;
+    Ok(total)
+}
+
+pub(super) fn confirm_download_version(remote: &RemoteEntry, current: &crate::webdav::DavEntry) -> AppResult<()> {
+    if current.etag != remote.etag {
+        return Err(AppError::retryable(
+            "DAV_PRECONDITION_FAILED", "下载期间远端版本发生变化；已保留临时文件",
+        ));
+    }
+    Ok(())
+}
+
 async fn confirm_local_absence(root: &Path, relative_path: &str) -> AppResult<()> {
     let relative = validate_relative_path(relative_path)?;
     let mut path = root.to_owned();
@@ -45,6 +87,21 @@ async fn remote_recycle_rechecks_the_local_path() {
     tokio::fs::remove_dir_all(root).await.unwrap();
 }
 
+#[tokio::test]
+async fn cached_download_observes_cancellation_before_installation() {
+    let staging = std::env::temp_dir().join(format!("projectsync-cached-cancel-{}", uuid::Uuid::new_v4()));
+    let client = WebDavClient::new("https://example.test/", "user", String::new(), true).unwrap();
+    let cancellation = CancellationToken::new();
+    let cancel_from_progress = cancellation.clone();
+    let progress: TransferProgress = Arc::new(move |_| cancel_from_progress.cancel());
+    let result = stage_download(
+        &client, "/file", &staging, Some(Arc::new(vec![1; 128 * 1024])), progress, Some(&cancellation),
+    ).await;
+    assert_eq!(result.unwrap_err().code, "TASK_CANCELLED");
+    assert!(tokio::fs::metadata(&staging).await.unwrap().len() < 128 * 1024);
+    tokio::fs::remove_file(staging).await.unwrap();
+}
+
 impl SyncCoordinator {
     pub async fn handle_retained_remote_file(&self, task_id: &str, restore: bool) -> AppResult<()> {
         let (root_id, _) = self.db.remote_trash_task(task_id).await?;
@@ -75,7 +132,7 @@ impl SyncCoordinator {
         };
         let id = uuid::Uuid::new_v4().to_string();
         let caps = account.capabilities.unwrap_or_else(unsafe_capabilities);
-        let bytes = match self.execute_item(&root, &client, &caps, &item, &id, None).await {
+        let bytes = match self.execute_item(&root, &client, &caps, &item, &id, None, None).await {
             Ok(bytes) => bytes,
             Err(error) => {
                 let _ = tokio::fs::remove_file(target.with_file_name(format!(".projectsync-{id}.stage"))).await;
@@ -99,6 +156,7 @@ impl SyncCoordinator {
         item: &PlannedAction,
         task_id: &str,
         total: u64,
+        cached_content: Option<Arc<Vec<u8>>>,
     ) -> AppResult<(u64, u64, u64, u64)> {
         self.ensure_sync_active(&root.id).await?;
         let cancellation = Arc::new(ActiveTaskCancellation {
@@ -128,7 +186,7 @@ impl SyncCoordinator {
         // Do not drop a whole transfer future on cancellation: a remote PUT, local
         // rename or trash copy may already have committed. The individual steps
         // below honour cancellation before writes and during staged downloads.
-        let result = self.execute_item(root, client, capabilities, item, task_id, Some(&cancellation.token)).await;
+        let result = self.execute_item(root, client, capabilities, item, task_id, Some(&cancellation.token), cached_content).await;
         if let Ok(mut tasks) = self.task_cancellations.lock() {
             tasks.remove(task_id);
         }
@@ -267,6 +325,7 @@ impl SyncCoordinator {
         item: &PlannedAction,
         task_id: &str,
         cancellation: Option<&CancellationToken>,
+        cached_content: Option<Arc<Vec<u8>>>,
     ) -> AppResult<u64> {
         ensure_task_not_cancelled(cancellation)?;
         let destination = remote_file_path(&root.remote_path, &item.path)?;
@@ -350,8 +409,8 @@ impl SyncCoordinator {
                 let _ = tokio::fs::remove_file(&staging).await;
                 let progress =
                     self.transfer_progress(&root.id, task_id, &item.path, item.action, remote.size);
-                let size = client.get_to_file_cancellable(
-                    &destination, &staging, Some(progress), cancellation,
+                let size = stage_download(
+                    client, &destination, &staging, cached_content, progress, cancellation,
                 ).await?;
                 ensure_task_not_cancelled(cancellation)?;
                 let hash = hash_file_async(&staging).await?;
@@ -365,12 +424,7 @@ impl SyncCoordinator {
                 let current = current.iter().find(|e| !e.is_collection).ok_or_else(|| {
                     AppError::retryable("DAV_NOT_FOUND", "下载期间远端文件已删除")
                 })?;
-                if current.etag != remote.etag {
-                    return Err(AppError::retryable(
-                        "DAV_PRECONDITION_FAILED",
-                        "下载期间远端版本发生变化；已保留临时文件",
-                    ));
-                }
+                confirm_download_version(remote, current)?;
                 ensure_task_not_cancelled(cancellation)?;
                 if item.action == SyncAction::DownloadUpdate {
                     if let Some(local) = item.local.as_ref() {

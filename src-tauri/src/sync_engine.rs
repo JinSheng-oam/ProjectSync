@@ -14,7 +14,7 @@ use remote_files::{
     ensure_remote_parent, put_remote_create_only, put_remote_update, read_remote_snapshot, rollback_remote_merge,
     verify_remote_hash,
 };
-use scan::{line_ending_equivalent_paths, scan_remote};
+use scan::{line_ending_equivalent_paths, scan_remote, ScanContentCache};
 
 use crate::{
     ai::{load_merge_config, request_merge},
@@ -454,6 +454,7 @@ impl SyncCoordinator {
         self.ensure_sync_active(&root.id).await?;
         self.db.set_root_status(&root.id, "SCANNING_REMOTE").await?;
         observation.begin_remote_scan();
+        let scan_content = ScanContentCache::default();
         let remote = scan_remote(
             &client,
             &root.remote_path,
@@ -461,6 +462,7 @@ impl SyncCoordinator {
             &old_baseline,
             &git_tracked_paths,
             capabilities.strong_etag_verified,
+            Some(&scan_content),
         )
         .await?;
         observation.remote_files(remote.len());
@@ -745,6 +747,7 @@ impl SyncCoordinator {
                                 &item,
                                 &task,
                                 total,
+                                None,
                             )
                             .await?;
                         summary.uploaded += uploaded;
@@ -761,9 +764,12 @@ impl SyncCoordinator {
             .map(|(item, task, total)| {
                 let client = client.clone();
                 let capabilities = capabilities.clone();
+                let cached_content = if matches!(item.action, SyncAction::DownloadNew | SyncAction::DownloadUpdate) {
+                    item.remote.as_ref().and_then(|remote| scan_content.take(remote))
+                } else { None };
                 async move {
                     let download = PendingDownload::from_plan(&item);
-                    let result = self.execute_planned_task(root, &client, &capabilities, &item, &task, total).await;
+                    let result = self.execute_planned_task(root, &client, &capabilities, &item, &task, total, cached_content).await;
                     (download, result)
                 }
             })
@@ -806,7 +812,7 @@ impl SyncCoordinator {
                 .await?;
             if ready {
                 let (_, _, failed, blocked) = self
-                    .execute_planned_task(&root, &client, &capabilities, &item, &task, total)
+                    .execute_planned_task(&root, &client, &capabilities, &item, &task, total, None)
                     .await?;
                 summary.failed += failed;
                 summary.blocked += blocked;

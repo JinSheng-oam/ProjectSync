@@ -243,6 +243,7 @@ impl SyncCoordinator {
                 &[],
                 &git_tracked_paths,
                 capabilities.strong_etag_verified,
+                None,
             )
             .await
             {

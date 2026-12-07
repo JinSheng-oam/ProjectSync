@@ -399,8 +399,8 @@ async fn digest_verification_avoids_get_only_for_a_matching_server_digest() {
         id: None, rule_type: crate::domain::RuleType::Include, pattern: "*.md".into(),
         priority: 0, enabled: true,
     };
-    assert!(scan_remote(&client, "/", &[include], &[], &HashSet::new(), false).await.is_ok());
-    assert_eq!(scan_remote(&client, "/", &[], &[], &HashSet::new(), false).await.unwrap_err().code,
+    assert!(scan_remote(&client, "/", &[include], &[], &HashSet::new(), false, None).await.is_ok());
+    assert_eq!(scan_remote(&client, "/", &[], &[], &HashSet::new(), false, None).await.unwrap_err().code,
         "DAV_PERMISSION_DENIED");
     let source = TempFile(std::env::temp_dir().join(format!("projectsync-digest-test-{}", uuid::Uuid::new_v4())));
     let contents = vec![b'a'; 1024 * 1024 + 7];
@@ -455,6 +455,27 @@ async fn digest_verification_avoids_get_only_for_a_matching_server_digest() {
     tokio::fs::write(&edited.0, b"another device").await.unwrap();
     let original_hash = blake3::hash(b"original remote").to_hex().to_string();
     let merged_hash = blake3::hash(b"merged result").to_hex().to_string();
+
+    client.put_file(&original.0, "/cached.txt", PutCondition::CreateOnly).await.unwrap();
+    let cache = ScanContentCache::default();
+    let include_cached = SyncRuleDto {
+        id: None, rule_type: crate::domain::RuleType::Include, pattern: "cached.txt".into(),
+        priority: 0, enabled: true,
+    };
+    let scanned = scan_remote(&client, "/", &[include_cached], &[], &HashSet::new(), true, Some(&cache)).await.unwrap();
+    assert_eq!(scanned.len(), 1);
+    let cached = cache.take(&scanned[0]).expect("verified snapshot was cached");
+    let stage = TempFile(std::env::temp_dir().join(format!("projectsync-cached-stage-{}", uuid::Uuid::new_v4())));
+    let before = client.traffic_snapshot();
+    let progress: TransferProgress = Arc::new(|_| {});
+    let size = super::transfer::stage_download(&client, "/cached.txt", &stage.0, Some(cached), progress, None).await.unwrap();
+    assert_eq!(size, b"original remote".len() as u64);
+    assert_eq!(client.traffic_snapshot().requests, before.requests);
+    assert_eq!(tokio::fs::read(&stage.0).await.unwrap(), b"original remote");
+    client.put_file(&edited.0, "/cached.txt", PutCondition::IfMatch(scanned[0].etag.clone().unwrap())).await.unwrap();
+    let changed = client.propfind("/cached.txt", 0).await.unwrap();
+    assert_eq!(super::transfer::confirm_download_version(&scanned[0], &changed[0]).unwrap_err().code, "DAV_PRECONDITION_FAILED");
+
     for path in ["/rollback", "/rollback-race"] {
         let before = client.traffic_snapshot();
         client.put_file(&original.0, path, PutCondition::CreateOnly).await.unwrap();
