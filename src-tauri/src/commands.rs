@@ -10,7 +10,7 @@ use crate::{
     credentials::CredentialStore,
     domain::{
         api, AiMergePreviewDto, ApiResult, AppSettingsDto, ConflictResolution, HistoryItemDto,
-        InitialSyncPreviewDto, RuleImpactDto, SyncFilePageDto, SyncRootDto, SyncRuleDto,
+        HistoryCleanupDto, InitialSyncPreviewDto, RuleImpactDto, SyncFilePageDto, SyncRootDto, SyncRuleDto,
         SyncStatusDto, SyncSummaryDto, TaskDto, WebDavAccountDto, WebDavAccountInput,
         WebDavCapabilities,
     },
@@ -78,6 +78,8 @@ pub fn register_commands(builder: tauri::Builder<tauri::Wry>) -> tauri::Builder<
         conflicts::apply_ai_merge,
         settings::query_sync_history,
         settings::notify_network_online,
+        settings::preview_history_cleanup,
+        settings::clean_history_records,
         settings::export_diagnostics,
         settings::backup_database,
         settings::get_app_settings,

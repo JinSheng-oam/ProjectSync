@@ -160,6 +160,12 @@ export interface SyncFilePageDto {
   total: number;
 }
 
+export interface HistoryCleanupDto {
+  before: number;
+  history: number;
+  tasks: number;
+}
+
 export interface InitialSyncPreviewDto {
   rootId: string;
   uploadsCount: number;

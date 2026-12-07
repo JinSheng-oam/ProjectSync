@@ -10,6 +10,18 @@ pub async fn notify_network_online(state: State<'_, AppState>) -> ApiResult<()> 
 }
 
 #[tauri::command]
+pub async fn preview_history_cleanup(state: State<'_, AppState>, days: u32) -> ApiResult<HistoryCleanupDto> {
+    api(state.db.preview_history_cleanup(days).await)
+}
+
+#[tauri::command]
+pub async fn clean_history_records(
+    state: State<'_, AppState>, before: i64, history: bool, tasks: bool,
+) -> ApiResult<HistoryCleanupDto> {
+    api(state.db.clean_history_records(before, history, tasks).await)
+}
+
+#[tauri::command]
 pub async fn query_sync_history(
     state: State<'_, AppState>,
     keyword: Option<String>,

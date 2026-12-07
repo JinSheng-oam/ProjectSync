@@ -348,6 +348,14 @@ pub struct SyncFilePageDto {
     pub total: u64,
 }
 
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HistoryCleanupDto {
+    pub before: i64,
+    pub history: u64,
+    pub tasks: u64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct InitialSyncPreviewDto {

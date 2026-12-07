@@ -5,6 +5,7 @@ mod tasks;
 mod history;
 mod conflicts;
 mod migrations;
+mod maintenance;
 
 use migrations::reconcile_migration_line_endings;
 

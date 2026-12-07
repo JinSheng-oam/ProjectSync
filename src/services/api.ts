@@ -7,6 +7,7 @@ import type {
   TaskDto,
   HistoryItemDto,
   SyncFilePageDto,
+  HistoryCleanupDto,
   InitialSyncPreviewDto,
   WebDavCapabilities,
   CreateWebDavAccountInput,
@@ -59,6 +60,18 @@ export const api = {
     if (!isTauriEnv) return;
     const { invoke } = await import('@tauri-apps/api/core');
     return invoke('notify_network_online');
+  },
+
+  async previewHistoryCleanup(days: number): Promise<HistoryCleanupDto> {
+    if (!isTauriEnv) return { before: Date.now() - days * 86_400_000, history: 0, tasks: 0 };
+    const { invoke } = await import('@tauri-apps/api/core');
+    return invoke('preview_history_cleanup', { days });
+  },
+
+  async cleanHistoryRecords(before: number, history: boolean, tasks: boolean): Promise<HistoryCleanupDto> {
+    if (!isTauriEnv) return { before, history: 0, tasks: 0 };
+    const { invoke } = await import('@tauri-apps/api/core');
+    return invoke('clean_history_records', { before, history, tasks });
   },
 
   async listSyncRoots(): Promise<SyncRootDto[]> {
