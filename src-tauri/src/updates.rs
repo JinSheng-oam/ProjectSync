@@ -19,6 +19,8 @@ use url::Url;
 
 const REPOSITORY: &str = "JinSheng-oam/ProjectSync";
 const AUTO_CHECK_KEY: &str = "autoCheckForUpdates";
+const PROXY_MODE_KEY: &str = "updateProxyMode";
+const PROXY_URL_KEY: &str = "updateProxyUrl";
 const AUTO_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
 const MAX_METADATA: usize = 2 * 1024 * 1024;
 const MAX_INSTALLER: u64 = 512 * 1024 * 1024;
@@ -32,7 +34,7 @@ pub(crate) struct AppUpdates {
 struct UpdateService {
     db: Database,
     current: Version,
-    client: Client,
+    client: Mutex<Client>,
     state: Mutex<UpdateSnapshot>,
     last_attempt: Mutex<Option<Instant>>,
     checking: Mutex<()>,
@@ -47,6 +49,8 @@ pub(crate) struct UpdateSnapshot {
     automatic: bool,
     checked_at: Option<i64>,
     checking: bool,
+    proxy_mode: String,
+    proxy_url: String,
     result: UpdateResult,
 }
 
@@ -103,32 +107,27 @@ pub(crate) struct DownloadProgress {
 impl AppUpdates {
     pub(crate) async fn new(db: Database, current: Version) -> AppResult<Self> {
         let automatic = db.setting(AUTO_CHECK_KEY).await?.as_deref() != Some("false");
-        let client = Client::builder()
-            .user_agent(format!("ProjectSync/{current}"))
-            .https_only(true)
-            .connect_timeout(Duration::from_secs(15))
-            .read_timeout(Duration::from_secs(30))
-            .redirect(Policy::custom(|attempt| {
-                if attempt.previous().len() >= 5 || !allowed_redirect(attempt.url()) {
-                    attempt.error("unexpected update download redirect")
-                } else {
-                    attempt.follow()
-                }
-            }))
-            .build()
-            .map_err(|error| AppError::new("UPDATE_CLIENT_FAILED", error.to_string()))?;
+        let proxy_mode = db
+            .setting(PROXY_MODE_KEY)
+            .await?
+            .filter(|mode| matches!(mode.as_str(), "system" | "manual" | "off"))
+            .unwrap_or_else(|| "system".into());
+        let proxy_url = db.setting(PROXY_URL_KEY).await?.unwrap_or_default();
+        let client = build_client(&current, &proxy_mode, &proxy_url)?;
         let state = UpdateSnapshot {
             current_version: current.to_string(),
             automatic,
             checked_at: None,
             checking: false,
+            proxy_mode,
+            proxy_url,
             result: UpdateResult::Idle,
         };
         Ok(Self {
             inner: Arc::new(UpdateService {
                 db,
                 current,
-                client,
+                client: Mutex::new(client),
                 state: Mutex::new(state),
                 last_attempt: Mutex::new(None),
                 checking: Mutex::new(()),
@@ -170,7 +169,8 @@ impl AppUpdates {
             let _ = app.emit(UPDATE_EVENT, &*state);
         }
 
-        let result = fetch_release(service)
+        let client = service.client.lock().await.clone();
+        let result = fetch_release(&client, &service.current)
             .await
             .unwrap_or_else(|error| UpdateResult::Failed {
                 message: error.message,
@@ -201,6 +201,36 @@ impl AppUpdates {
         Ok(())
     }
 
+    async fn set_proxy(&self, app: &AppHandle, mode: String, url: String) -> AppResult<UpdateSnapshot> {
+        let service = &self.inner;
+        let mode = match mode.as_str() {
+            "system" | "off" => mode,
+            "manual" => "manual".to_string(),
+            _ => {
+                return Err(AppError::new(
+                    "UPDATE_PROXY_INVALID",
+                    "不支持的代理模式",
+                ))
+            }
+        };
+        let url = if mode == "manual" {
+            normalize_proxy_url(&url)?
+        } else {
+            url.trim().to_string()
+        };
+        let client = build_client(&service.current, &mode, &url)?;
+        service.db.set_setting(PROXY_MODE_KEY, &mode).await?;
+        service.db.set_setting(PROXY_URL_KEY, &url).await?;
+        *service.client.lock().await = client;
+        let mut state = service.state.lock().await;
+        state.proxy_mode = mode;
+        state.proxy_url = url;
+        let snapshot = state.clone();
+        drop(state);
+        let _ = app.emit(UPDATE_EVENT, &snapshot);
+        Ok(snapshot)
+    }
+
     async fn download(
         &self,
         directory: &Path,
@@ -222,7 +252,8 @@ impl AppUpdates {
         }
         .ok_or_else(|| AppError::new("UPDATE_STALE", "可下载的版本已变化，请重新检查更新"))?;
 
-        save_installer(&service.client, &installer, directory, |received| {
+        let client = service.client.lock().await.clone();
+        save_installer(&client, &installer, directory, |received| {
             let _ = progress.send(DownloadProgress {
                 received,
                 total: installer.size,
@@ -382,9 +413,8 @@ fn restart_command(installer: &Path, executable: &Path) -> String {
     format!("{silent} & start \"\" \"{}\"", executable.display())
 }
 
-async fn fetch_release(service: &UpdateService) -> AppResult<UpdateResult> {
-    let response = service
-        .client
+async fn fetch_release(client: &Client, current: &Version) -> AppResult<UpdateResult> {
+    let response = client
         .get(format!(
             "https://api.github.com/repos/{REPOSITORY}/releases/latest"
         ))
@@ -415,7 +445,112 @@ async fn fetch_release(service: &UpdateService) -> AppResult<UpdateResult> {
         "x86" => "x86",
         other => other,
     };
-    select_installers(release, &service.current, architecture)
+    select_installers(release, current, architecture)
+}
+
+/// 更新客户端只使用本应用自己的代理设置：系统代理、手动地址或直连。
+/// 环境变量代理仍由 reqwest 默认行为处理，不受这里影响。
+fn build_client(current: &Version, proxy_mode: &str, proxy_url: &str) -> AppResult<Client> {
+    let mut builder = Client::builder()
+        .user_agent(format!("ProjectSync/{current}"))
+        .https_only(true)
+        .connect_timeout(Duration::from_secs(15))
+        .read_timeout(Duration::from_secs(30))
+        .redirect(Policy::custom(|attempt| {
+            if attempt.previous().len() >= 5 || !allowed_redirect(attempt.url()) {
+                attempt.error("unexpected update download redirect")
+            } else {
+                attempt.follow()
+            }
+        }));
+    if let Some(proxy) = update_proxy(proxy_mode, proxy_url) {
+        builder = builder.proxy(proxy);
+    }
+    builder
+        .build()
+        .map_err(|error| AppError::new("UPDATE_CLIENT_FAILED", error.to_string()))
+}
+
+fn update_proxy(mode: &str, url: &str) -> Option<reqwest::Proxy> {
+    let proxy_url = match mode {
+        "off" => return None,
+        "manual" => normalize_proxy_url(url).ok()?,
+        _ => system_proxy_url()?,
+    };
+    reqwest::Proxy::all(&proxy_url).ok()
+}
+
+#[cfg(windows)]
+fn system_proxy_url() -> Option<String> {
+    use winreg::{
+        enums::{HKEY_CURRENT_USER, KEY_READ},
+        RegKey,
+    };
+    let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+    let key = hkcu
+        .open_subkey_with_flags(
+            "Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings",
+            KEY_READ,
+        )
+        .ok()?;
+    let enabled: u32 = key.get_value("ProxyEnable").ok()?;
+    if enabled == 0 {
+        return None;
+    }
+    let server: String = key.get_value("ProxyServer").ok()?;
+    parse_proxy_server(&server)
+}
+
+#[cfg(not(windows))]
+fn system_proxy_url() -> Option<String> {
+    None
+}
+
+/// Windows 的 ProxyServer 可能是 `host:port`，也可能按协议写成
+/// `http=host:port;https=host:port`；统一取 http 代理。
+fn parse_proxy_server(value: &str) -> Option<String> {
+    let value = value.trim();
+    if value.is_empty() {
+        return None;
+    }
+    let candidate = if value.contains('=') {
+        value
+            .split(';')
+            .filter_map(|entry| entry.split_once('='))
+            .find(|(scheme, _)| scheme.trim().eq_ignore_ascii_case("http"))
+            .map(|(_, proxy)| proxy.trim())?
+    } else {
+        value
+    };
+    normalize_proxy_url(candidate).ok()
+}
+
+/// 校验并规范化代理地址：允许省略 `http://`，只接受 http / https 代理。
+fn normalize_proxy_url(value: &str) -> AppResult<String> {
+    let value = value.trim();
+    if value.is_empty() {
+        return Err(AppError::new(
+            "UPDATE_PROXY_INVALID",
+            "请输入代理地址，例如 http://127.0.0.1:7890",
+        ));
+    }
+    let candidate = if value.contains("://") {
+        value.to_string()
+    } else {
+        format!("http://{value}")
+    };
+    let url = Url::parse(&candidate)
+        .map_err(|_| AppError::new("UPDATE_PROXY_INVALID", "代理地址格式不正确"))?;
+    if !matches!(url.scheme(), "http" | "https") {
+        return Err(AppError::new(
+            "UPDATE_PROXY_INVALID",
+            "仅支持 HTTP 或 HTTPS 代理",
+        ));
+    }
+    if url.host_str().is_none_or(str::is_empty) {
+        return Err(AppError::new("UPDATE_PROXY_INVALID", "代理地址缺少主机名"));
+    }
+    Ok(candidate)
 }
 
 fn select_installers(
@@ -592,6 +727,16 @@ pub(crate) async fn set_auto_update_check(
 }
 
 #[tauri::command]
+pub(crate) async fn set_update_proxy(
+    app: AppHandle,
+    updates: State<'_, AppUpdates>,
+    mode: String,
+    url: String,
+) -> ApiResult<UpdateSnapshot> {
+    api(updates.set_proxy(&app, mode, url).await)
+}
+
+#[tauri::command]
 pub(crate) async fn download_app_update(
     app: AppHandle,
     updates: State<'_, AppUpdates>,
@@ -696,6 +841,39 @@ mod tests {
                 asset("unrelated.exe".into()),
             ],
         }
+    }
+
+    #[test]
+    fn proxy_settings_are_normalized_and_reject_unusable_values() {
+        assert_eq!(
+            parse_proxy_server("127.0.0.1:7897").unwrap(),
+            "http://127.0.0.1:7897"
+        );
+        assert_eq!(
+            parse_proxy_server("http=127.0.0.1:7897;https=127.0.0.1:7897").unwrap(),
+            "http://127.0.0.1:7897"
+        );
+        assert!(parse_proxy_server("socks=127.0.0.1:1080").is_none());
+        assert!(parse_proxy_server("   ").is_none());
+        assert_eq!(
+            normalize_proxy_url(" http://127.0.0.1:7890 ").unwrap(),
+            "http://127.0.0.1:7890"
+        );
+        assert_eq!(
+            normalize_proxy_url("127.0.0.1:7890").unwrap(),
+            "http://127.0.0.1:7890"
+        );
+        assert_eq!(normalize_proxy_url("https://proxy.example:8443").unwrap(), "https://proxy.example:8443");
+        assert!(normalize_proxy_url("socks5://127.0.0.1:1080").is_err());
+        assert!(normalize_proxy_url("http://").is_err());
+        assert!(normalize_proxy_url("").is_err());
+    }
+
+    #[test]
+    fn update_proxy_mode_selects_direct_manual_or_system() {
+        assert!(update_proxy("off", "http://127.0.0.1:7890").is_none());
+        assert!(update_proxy("manual", "http://127.0.0.1:7890").is_some());
+        assert!(update_proxy("manual", "not a url").is_none());
     }
 
     #[test]

@@ -1,3 +1,4 @@
+import { useEffect, useState } from 'react';
 import { Download, RefreshCw } from 'lucide-react';
 import { Button } from '../../components/common/UIComponents';
 import { api } from '../../services/api';
@@ -5,6 +6,13 @@ import type { AppUpdateController } from './useAppUpdates';
 
 export function AppUpdateSettings({ updates }: { updates: AppUpdateController }) {
   const { snapshot, request, download, savedPath, error } = updates;
+  const [proxyMode, setProxyMode] = useState('system');
+  const [proxyUrl, setProxyUrl] = useState('');
+  useEffect(() => {
+    if (!snapshot) return;
+    setProxyMode(snapshot.proxyMode);
+    setProxyUrl(snapshot.proxyUrl);
+  }, [snapshot?.proxyMode, snapshot?.proxyUrl]);
   if (!api.isTauri) return null;
 
   const result = snapshot?.result;
@@ -33,6 +41,50 @@ export function AppUpdateSettings({ updates }: { updates: AppUpdateController })
           disabled={!snapshot || !!request} checked={snapshot?.automatic ?? false}
           onChange={(event) => void updates.setAutomatic(event.target.checked)} />
       </label>
+
+      <div className="space-y-2 rounded-xl border border-slate-200 bg-slate-50 p-3.5 text-xs dark:border-slate-700 dark:bg-slate-800/50">
+        <div className="flex items-center justify-between gap-4">
+          <span>
+            <span className="block font-medium">更新代理</span>
+            <span className="mt-1 block text-slate-600 dark:text-slate-300">
+              检查更新与下载安装包时使用，不影响 WebDAV 同步和 AI 请求；保存后立即生效。
+            </span>
+          </span>
+          <select
+            aria-label="更新代理"
+            className="shrink-0 rounded-lg border border-slate-200 bg-white px-2 py-1 text-xs text-slate-900 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
+            disabled={!snapshot || !!request}
+            value={proxyMode}
+            onChange={(event) => {
+              const mode = event.target.value;
+              setProxyMode(mode);
+              if (mode !== 'manual') void updates.setProxy(mode, '');
+            }}
+          >
+            <option value="system">跟随系统代理</option>
+            <option value="manual">手动代理</option>
+            <option value="off">不使用代理</option>
+          </select>
+        </div>
+        {proxyMode === 'manual' && (
+          <div className="flex flex-wrap items-center gap-2">
+            <input
+              aria-label="手动代理地址"
+              className="min-w-[220px] flex-1 rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs text-slate-900 focus:border-indigo-500 focus:outline-none dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
+              placeholder="http://127.0.0.1:7890"
+              value={proxyUrl}
+              onChange={(event) => setProxyUrl(event.target.value)}
+              onKeyDown={(event) => {
+                if (event.key === 'Enter' && proxyUrl.trim() && !request) void updates.setProxy('manual', proxyUrl);
+              }}
+            />
+            <Button variant="secondary" size="sm" disabled={!!request || !proxyUrl.trim()}
+              onClick={() => void updates.setProxy('manual', proxyUrl)}>
+              {request === 'proxy' ? '保存中…' : '保存代理'}
+            </Button>
+          </div>
+        )}
+      </div>
 
       <div role="status" className="space-y-1 text-xs text-slate-600 dark:text-slate-300">
         {result?.status === 'current' && <p>当前已是最新版本。</p>}

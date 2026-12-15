@@ -37,6 +37,7 @@ pub fn register_commands(builder: tauri::Builder<tauri::Wry>) -> tauri::Builder<
         crate::updates::set_auto_update_check,
         crate::updates::download_app_update,
         crate::updates::install_app_update,
+        crate::updates::set_update_proxy,
         webdav::list_webdav_accounts,
         webdav::create_webdav_account,
         webdav::update_webdav_account,
