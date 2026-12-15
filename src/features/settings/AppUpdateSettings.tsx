@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
 import { Download, RefreshCw } from 'lucide-react';
 import { Button } from '../../components/common/UIComponents';
+import { SelectMenu } from '../../components/common/SelectMenu';
 import { api } from '../../services/api';
 import type { AppUpdateController } from './useAppUpdates';
 
@@ -50,21 +51,20 @@ export function AppUpdateSettings({ updates }: { updates: AppUpdateController })
               检查更新与下载安装包时使用，不影响 WebDAV 同步和 AI 请求；保存后立即生效。
             </span>
           </span>
-          <select
-            aria-label="更新代理"
-            className="shrink-0 rounded-lg border border-slate-200 bg-white px-2 py-1 text-xs text-slate-900 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
-            disabled={!snapshot || !!request}
+          <SelectMenu
+            label="更新代理"
+            className="w-36 shrink-0"
             value={proxyMode}
-            onChange={(event) => {
-              const mode = event.target.value;
+            options={[
+              { value: 'system', label: '跟随系统代理' },
+              { value: 'manual', label: '手动代理' },
+              { value: 'off', label: '不使用代理' },
+            ]}
+            onChange={(mode) => {
               setProxyMode(mode);
               if (mode !== 'manual') void updates.setProxy(mode, '');
             }}
-          >
-            <option value="system">跟随系统代理</option>
-            <option value="manual">手动代理</option>
-            <option value="off">不使用代理</option>
-          </select>
+          />
         </div>
         {proxyMode === 'manual' && (
           <div className="flex flex-wrap items-center gap-2">
