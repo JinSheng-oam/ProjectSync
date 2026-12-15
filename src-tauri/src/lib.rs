@@ -17,8 +17,13 @@ pub use app::AppState;
 use tauri::Manager;
 
 pub fn run() {
-    let builder =
-        commands::register_commands(tauri::Builder::default().plugin(tauri_plugin_dialog::init()));
+    let builder = commands::register_commands(
+        tauri::Builder::default()
+            .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+                show_main(app);
+            }))
+            .plugin(tauri_plugin_dialog::init()),
+    );
     let builder_result = builder
         .setup(|app| {
             let state = tauri::async_runtime::block_on(AppState::initialize(app.handle()))
@@ -31,13 +36,26 @@ pub fn run() {
             app.manage(state.clone());
             state.start_background(app.handle().clone());
             install_tray(app)?;
+            // 升级换了安装目录后，旧的自启项会指向已删除的 exe，这里按当前路径重写一次。
+            #[cfg(not(debug_assertions))]
+            {
+                let startup_state = state.clone();
+                tauri::async_runtime::spawn(async move {
+                    if matches!(crate::startup::is_enabled(), Ok(true)) {
+                        let minimized = startup_state
+                            .db
+                            .setting("startMinimized")
+                            .await
+                            .ok()
+                            .flatten()
+                            .is_some_and(|value| value == "true");
+                        let _ = crate::startup::set_enabled(true, minimized);
+                    }
+                });
+            }
             if let Some(window) = app.get_webview_window("main") {
-                let start_minimized = std::env::args().any(|arg| arg == "--start-minimized")
-                    || tauri::async_runtime::block_on(state.db.setting("startMinimized"))
-                        .ok()
-                        .flatten()
-                        .is_some_and(|value| value == "true");
-                if start_minimized {
+                // 只有开机自启带的参数才隐藏窗口；手动双击图标必须显示界面。
+                if std::env::args().any(|arg| arg == "--start-minimized") {
                     let _ = window.hide();
                 }
                 let closing_window = window.clone();

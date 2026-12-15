@@ -127,7 +127,7 @@ export function SettingsView({ roots, onSaved, updates }: {
           <input id="device-name" value={deviceName} maxLength={64} onChange={(event) => setDeviceName(event.target.value)} className="w-full bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700 rounded-xl px-3 py-2 text-xs text-slate-900 dark:text-slate-100 focus:outline-none focus:border-indigo-500" />
         </div>
         <ToggleRow title="登录 Windows 后自动启动" checked={autostart} onChange={setAutostart} />
-        <ToggleRow title="启动后最小化到托盘" checked={startMinimized} onChange={setStartMinimized} />
+        <ToggleRow title="开机自启后最小化到托盘" description="只在登录 Windows 自动启动时生效；手动打开图标始终显示窗口。" checked={startMinimized} onChange={setStartMinimized} />
       </section>
 
       {api.isTauri && (
