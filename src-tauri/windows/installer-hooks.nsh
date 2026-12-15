@@ -1,3 +1,7 @@
+; This hook is !include'd before installer.nsi defines ${PRODUCTNAME} / ${MAINBINARYNAME},
+; so the product and binary names are spelled out literally here. Using the macros
+; leaves unexpanded "${PRODUCTNAME}" text in the install path.
+
 Var ProjectSyncInstallProbe
 Var ProjectSyncInstallCandidate
 Var ProjectSyncInstallSuffix
@@ -8,7 +12,7 @@ Var ProjectSyncInstallIsExisting
 
 Function ProjectSyncCheckExistingInstallation
   StrCpy $ProjectSyncInstallIsExisting 0
-  IfFileExists "$ProjectSyncInstallProbe\${MAINBINARYNAME}.exe" 0 ProjectSyncCheckExistingInstallationDone
+  IfFileExists "$ProjectSyncInstallProbe\projectsync.exe" 0 ProjectSyncCheckExistingInstallationDone
   IfFileExists "$ProjectSyncInstallProbe\uninstall.exe" ProjectSyncCheckExistingInstallationFound
 
   ReadRegStr $0 HKCU "Software\projectsync\ProjectSync" "InstallDir"
@@ -53,7 +57,7 @@ Function ProjectSyncResolveInstallDirectory
   StrCmp $ProjectSyncInstallIsEmpty 1 ProjectSyncResolveInstallDirectoryDone
 
   ; Keep existing user files untouched by installing into a dedicated child directory.
-  StrCpy $ProjectSyncInstallCandidate "$INSTDIR\${PRODUCTNAME}"
+  StrCpy $ProjectSyncInstallCandidate "$INSTDIR\ProjectSync"
   StrCpy $ProjectSyncInstallSuffix 2
   ProjectSyncResolveInstallDirectoryCandidateLoop:
     StrCpy $ProjectSyncInstallProbe "$ProjectSyncInstallCandidate"
@@ -64,7 +68,7 @@ Function ProjectSyncResolveInstallDirectory
     Call ProjectSyncCheckInstallDirectoryEmpty
     StrCmp $ProjectSyncInstallIsEmpty 1 ProjectSyncResolveInstallDirectoryUseCandidate
     IntOp $ProjectSyncInstallSuffix $ProjectSyncInstallSuffix + 1
-    StrCpy $ProjectSyncInstallCandidate "$INSTDIR\${PRODUCTNAME} ($ProjectSyncInstallSuffix)"
+    StrCpy $ProjectSyncInstallCandidate "$INSTDIR\ProjectSync ($ProjectSyncInstallSuffix)"
     Goto ProjectSyncResolveInstallDirectoryCandidateLoop
 
   ProjectSyncResolveInstallDirectoryUseCandidate:
@@ -78,4 +82,9 @@ FunctionEnd
 
 !macro NSIS_HOOK_PREINSTALL
   Call ProjectSyncResolveInstallDirectory
+!macroend
+
+; 卸载时移除登录自启项，避免升级/卸载后残留指向已删除 exe 的启动命令。
+!macro NSIS_HOOK_POSTUNINSTALL
+  DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "ProjectSync"
 !macroend
