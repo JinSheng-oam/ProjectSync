@@ -64,9 +64,17 @@ export function AppUpdateSettings({ updates }: { updates: AppUpdateController })
         </div>
       )}
       {savedPath && (
-        <div role="status" className="text-xs text-emerald-700 dark:text-emerald-300">
-          <p>安装包已校验并保存，退出 ProjectSync 后运行安装包即可更新。</p>
-          <p className="mt-1 break-all font-mono select-all">{savedPath}</p>
+        <div role="status" className="space-y-2 text-xs text-emerald-700 dark:text-emerald-300">
+          <p>安装包已校验并保存。</p>
+          <div className="flex flex-wrap items-center gap-2">
+            <Button variant="primary" size="sm" onClick={() => void updates.installInstaller(savedPath)}
+              disabled={!!request} className="gap-1.5">
+              <Download className="h-3.5 w-3.5" />
+              {request === 'install' ? '正在启动安装…' : '立即安装并重启'}
+            </Button>
+            <span className="text-slate-600 dark:text-slate-300">安装时 ProjectSync 会退出，完成后自动重新打开。</span>
+          </div>
+          <p className="break-all font-mono select-all">{savedPath}</p>
         </div>
       )}
       {(error || result?.status === 'failed') && (

@@ -8,7 +8,7 @@ use reqwest::{redirect::Policy, Client, Response, StatusCode};
 use semver::Version;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::{path::Path, sync::Arc, time::Duration};
+use std::{path::Path, process::Command, sync::Arc, time::Duration};
 use tauri::{ipc::Channel, AppHandle, Emitter, Manager, State};
 use tokio::{
     io::AsyncWriteExt,
@@ -231,6 +231,45 @@ impl AppUpdates {
         .await
         .map(|path| path.to_string_lossy().into_owned())
     }
+
+    async fn install(&self, app: &AppHandle, path: &Path) -> AppResult<()> {
+        let service = &self.inner;
+        let installer = {
+            let state = service.state.lock().await;
+            let UpdateResult::Available { installers, .. } = &state.result else {
+                return Err(AppError::new(
+                    "UPDATE_STALE",
+                    "可更新的版本已变化，请重新检查更新",
+                ));
+            };
+            match_downloaded_installer(path, installers).cloned()
+        };
+        let installer = installer.ok_or_else(|| {
+            AppError::new(
+                "UPDATE_INSTALLER_MISMATCH",
+                "安装包与当前下载的更新不一致，请重新下载",
+            )
+        })?;
+        let bytes = tokio::fs::read(path).await?;
+        if bytes.len() as u64 != installer.size {
+            return Err(AppError::new(
+                "UPDATE_INTEGRITY_FAILED",
+                "安装包大小与发布信息不一致，请重新下载",
+            ));
+        }
+        let sha256: [u8; 32] = Sha256::digest(&bytes).into();
+        if sha256 != installer.sha256 {
+            return Err(AppError::new(
+                "UPDATE_INTEGRITY_FAILED",
+                "安装包 SHA-256 校验失败，请重新下载",
+            ));
+        }
+        let executable = std::env::current_exe()
+            .map_err(|error| AppError::new("UPDATE_INSTALL_PATH", error.to_string()))?;
+        launch_installer(path, &executable)?;
+        app.exit(0);
+        Ok(())
+    }
 }
 
 async fn save_installer(
@@ -278,6 +317,69 @@ async fn save_installer(
     .await;
     let _ = tokio::fs::remove_file(staging).await;
     result
+}
+
+/// 只接受本次检查记录过的安装包（允许保存时附加的 8 位十六进制后缀）。
+fn match_downloaded_installer<'a>(
+    path: &Path,
+    installers: &'a [Installer],
+) -> Option<&'a Installer> {
+    let name = path.file_name()?.to_str()?;
+    let extension = path.extension()?.to_str()?;
+    if !extension.eq_ignore_ascii_case("exe") && !extension.eq_ignore_ascii_case("msi") {
+        return None;
+    }
+    let unsuffixed = strip_unique_suffix(name);
+    installers.iter().find(|installer| {
+        installer.name == name || unsuffixed.as_deref() == Some(installer.name.as_str())
+    })
+}
+
+fn strip_unique_suffix(name: &str) -> Option<String> {
+    let (stem, extension) = name.rsplit_once('.')?;
+    let (base, suffix) = stem.rsplit_once('-')?;
+    (suffix.len() == 8 && suffix.bytes().all(|byte| byte.is_ascii_hexdigit()))
+        .then(|| format!("{base}.{extension}"))
+}
+
+/// 静默安装后重启新版：安装器必须脱离本进程运行，否则应用退出会中断安装。
+fn launch_installer(installer: &Path, executable: &Path) -> AppResult<()> {
+    let script = restart_command(installer, executable);
+    // 直接用命令行而不是 .cmd 文件：批处理文件按 ANSI 解码，中文路径会被写坏。
+    #[cfg(windows)]
+    let mut command = {
+        use std::os::windows::process::CommandExt;
+        let mut command = Command::new("cmd");
+        command.raw_arg(format!("/c {script}"));
+        command.creation_flags(0x0800_0000);
+        command
+    };
+    #[cfg(not(windows))]
+    let mut command = {
+        let mut command = Command::new("sh");
+        command.args(["-c", &script]);
+        command
+    };
+    command
+        .spawn()
+        .map(|_| ())
+        .map_err(|error| AppError::new("UPDATE_INSTALL_LAUNCH", error.to_string()))
+}
+
+fn restart_command(installer: &Path, executable: &Path) -> String {
+    let silent = if installer
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("msi"))
+    {
+        format!(
+            "start \"\" /wait msiexec /i \"{}\" /quiet /norestart",
+            installer.display()
+        )
+    } else {
+        format!("start \"\" /wait \"{}\" /S", installer.display())
+    };
+    format!("{silent} & start \"\" \"{}\"", executable.display())
 }
 
 async fn fetch_release(service: &UpdateService) -> AppResult<UpdateResult> {
@@ -452,8 +554,7 @@ async fn write_verified_installer(
     Ok(())
 }
 
-fn network_error(error: reqwest::Error) -> AppError {
-    let message = match error.status() {
+fn network_error(error: reqwest::Error) -> AppError {    let message = match error.status() {
         Some(StatusCode::FORBIDDEN | StatusCode::TOO_MANY_REQUESTS) => {
             "GitHub 暂时限制访问，请稍后重试".into()
         }
@@ -506,6 +607,36 @@ pub(crate) async fn download_app_update(
         updates
             .download(&directory, &version, &name, progress)
             .await
+    }
+    .await)
+}
+
+#[tauri::command]
+pub(crate) async fn install_app_update(
+    app: AppHandle,
+    updates: State<'_, AppUpdates>,
+    path: String,
+) -> ApiResult<()> {
+    api(async {
+        let directory = app
+            .path()
+            .download_dir()
+            .map_err(|_| AppError::new("UPDATE_DOWNLOAD_PATH", "无法找到 Windows 下载目录"))?;
+        let canonical = std::fs::canonicalize(&path).map_err(|_| {
+            AppError::new(
+                "UPDATE_INSTALLER_MISSING",
+                "安装包已被移动或删除，请重新下载",
+            )
+        })?;
+        let directory = std::fs::canonicalize(&directory)
+            .map_err(|_| AppError::new("UPDATE_DOWNLOAD_PATH", "无法找到 Windows 下载目录"))?;
+        if canonical.parent() != Some(directory.as_path()) {
+            return Err(AppError::new(
+                "UPDATE_INSTALLER_MISMATCH",
+                "只允许安装本次下载到下载目录的安装包",
+            ));
+        }
+        updates.install(&app, &canonical).await
     }
     .await)
 }
@@ -565,6 +696,43 @@ mod tests {
                 asset("unrelated.exe".into()),
             ],
         }
+    }
+
+    #[test]
+    fn only_trusted_downloaded_installers_can_be_installed() {
+        let installers = [Installer {
+            name: "ProjectSync_1.2.1_x64-setup.exe".into(),
+            size: 12,
+            sha256: [0xab; 32],
+            url: Url::parse("https://example.invalid/setup.exe").unwrap(),
+        }];
+        let downloaded = |name: &str| {
+            match_downloaded_installer(Path::new(&format!("C:/Users/x/Downloads/{name}")), &installers)
+                .cloned()
+        };
+        assert!(downloaded("ProjectSync_1.2.1_x64-setup.exe").is_some());
+        assert!(downloaded("ProjectSync_1.2.1_x64-setup-1a2b3c4d.exe").is_some());
+        assert!(downloaded("ProjectSync_1.2.1_x64-setup.zip").is_none());
+        assert!(downloaded("ProjectSync_1.2.1_x64-setup-1a2b3c4d5e6f7890.exe").is_none());
+        assert!(downloaded("unrelated.exe").is_none());
+    }
+
+    #[test]
+    fn install_command_runs_silently_then_restarts_the_app() {
+        assert_eq!(
+            restart_command(
+                Path::new("C:/Users/x/Downloads/ProjectSync_1.2.1_x64-setup.exe"),
+                Path::new("D:/SoftWare/ProjectSync/projectsync.exe"),
+            ),
+            "start \"\" /wait \"C:/Users/x/Downloads/ProjectSync_1.2.1_x64-setup.exe\" /S & start \"\" \"D:/SoftWare/ProjectSync/projectsync.exe\""
+        );
+        let msi = restart_command(
+            Path::new("C:/Users/x/Downloads/ProjectSync_1.2.1_x64_en-US.msi"),
+            Path::new("D:/SoftWare/ProjectSync/projectsync.exe"),
+        );
+        assert!(msi.starts_with(
+            "start \"\" /wait msiexec /i \"C:/Users/x/Downloads/ProjectSync_1.2.1_x64_en-US.msi\" /quiet /norestart & "
+        ));
     }
 
     #[test]

@@ -20,7 +20,7 @@ type DownloadProgress = { received: number; total: number };
 export function useAppUpdates() {
   const [snapshot, setSnapshot] = useState<UpdateSnapshot | null>(null);
   const [error, setError] = useState('');
-  const [request, setRequest] = useState<'check' | 'setting' | 'download' | null>(null);
+  const [request, setRequest] = useState<'check' | 'setting' | 'download' | 'install' | null>(null);
   const [download, setDownload] = useState<(DownloadProgress & { name: string }) | null>(null);
   const [savedPath, setSavedPath] = useState('');
 
@@ -96,7 +96,19 @@ export function useAppUpdates() {
     }
   }
 
-  return { snapshot, error, request, download, savedPath, check, setAutomatic, downloadInstaller };
+  async function installInstaller(path: string) {
+    setError('');
+    setRequest('install');
+    try {
+      const { invoke } = await import('@tauri-apps/api/core');
+      await invoke('install_app_update', { path });
+    } catch (reason: unknown) {
+      setError(getErrorMessage(reason, '启动安装失败'));
+      setRequest(null);
+    }
+  }
+
+  return { snapshot, error, request, download, savedPath, check, setAutomatic, downloadInstaller, installInstaller };
 }
 
 export type AppUpdateController = ReturnType<typeof useAppUpdates>;

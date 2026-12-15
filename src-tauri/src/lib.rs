@@ -36,21 +36,26 @@ pub fn run() {
             app.manage(state.clone());
             state.start_background(app.handle().clone());
             install_tray(app)?;
-            // 升级换了安装目录后，旧的自启项会指向已删除的 exe，这里按当前路径重写一次。
+            // 升级（含静默安装）会跑旧版的卸载器，可能清掉自启项；按保存的设置重写回当前路径。
             #[cfg(not(debug_assertions))]
             {
                 let startup_state = state.clone();
                 tauri::async_runtime::spawn(async move {
-                    if matches!(crate::startup::is_enabled(), Ok(true)) {
-                        let minimized = startup_state
-                            .db
-                            .setting("startMinimized")
-                            .await
-                            .ok()
-                            .flatten()
-                            .is_some_and(|value| value == "true");
-                        let _ = crate::startup::set_enabled(true, minimized);
-                    }
+                    let enabled = startup_state
+                        .db
+                        .setting("autoStart")
+                        .await
+                        .ok()
+                        .flatten()
+                        .is_some_and(|value| value == "true");
+                    let minimized = startup_state
+                        .db
+                        .setting("startMinimized")
+                        .await
+                        .ok()
+                        .flatten()
+                        .is_some_and(|value| value == "true");
+                    let _ = crate::startup::set_enabled(enabled, minimized);
                 });
             }
             if let Some(window) = app.get_webview_window("main") {
