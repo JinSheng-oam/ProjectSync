@@ -463,8 +463,14 @@ fn build_client(current: &Version, proxy_mode: &str, proxy_url: &str) -> AppResu
                 attempt.follow()
             }
         }));
-    if let Some(proxy) = update_proxy(proxy_mode, proxy_url) {
-        builder = builder.proxy(proxy);
+    match proxy_mode {
+        // 「不使用代理」要连环境变量代理也一并忽略，否则 reqwest 仍会读 HTTP_PROXY。
+        "off" => builder = builder.no_proxy(),
+        _ => {
+            if let Some(proxy) = update_proxy(proxy_mode, proxy_url) {
+                builder = builder.proxy(proxy);
+            }
+        }
     }
     builder
         .build()
