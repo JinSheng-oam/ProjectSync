@@ -172,6 +172,9 @@ pub struct SyncRootDto {
     pub poll_interval_seconds: u32,
     pub debounce_ms: u32,
     pub last_sync_at: Option<i64>,
+    pub last_error_code: Option<String>,
+    pub last_error_message: Option<String>,
+    pub last_error_at: Option<i64>,
     pub file_count: Option<u64>,
     pub pending_changes: Option<u64>,
 }

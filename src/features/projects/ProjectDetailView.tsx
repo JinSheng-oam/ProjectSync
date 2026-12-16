@@ -15,6 +15,7 @@ import {
   FileText,
   AlertTriangle,
   Fingerprint,
+  XCircle,
 } from 'lucide-react';
 import {
   SyncRootDto,
@@ -318,6 +319,21 @@ export function ProjectDetailView({
           </Button>
         </div>
       </div>
+
+      {root.status === 'ERROR' && (
+        <div role="alert" className="flex items-start gap-3 rounded-2xl border border-rose-200 bg-rose-50 px-4 py-3 text-xs text-rose-800 shadow-soft-sm dark:border-rose-800 dark:bg-rose-950/40 dark:text-rose-300">
+          <XCircle className="mt-0.5 h-4 w-4 shrink-0" />
+          <div className="min-w-0 space-y-1">
+            <p className="text-sm font-semibold">上次同步异常</p>
+            <p className="break-words">{root.lastErrorMessage || '同步未能完成，请在同步历史中查看详情'}</p>
+            {(root.lastErrorCode || root.lastErrorAt) && (
+              <p className="font-mono text-[11px] opacity-75">
+                {[root.lastErrorCode, root.lastErrorAt ? new Date(root.lastErrorAt).toLocaleString() : ''].filter(Boolean).join(' · ')}
+              </p>
+            )}
+          </div>
+        </div>
+      )}
 
       {/* Tabs Stepped Navigation */}
       <div className="flex items-center gap-1 border-b border-slate-200 dark:border-slate-800 text-xs font-medium">

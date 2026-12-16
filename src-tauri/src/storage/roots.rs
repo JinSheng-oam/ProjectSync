@@ -170,6 +170,9 @@ fn root_dto_from_row(r: &sqlx::sqlite::SqliteRow) -> AppResult<SyncRootDto> {
         poll_interval_seconds: r.get::<i64, _>("poll_interval_seconds").max(0) as u32,
         debounce_ms: r.get::<i64, _>("debounce_ms").max(0) as u32,
         last_sync_at: r.get("last_sync_at"),
+        last_error_code: r.get("last_error_code"),
+        last_error_message: r.get("last_error_message"),
+        last_error_at: r.get("last_error_at"),
         file_count: Some(r.get::<i64, _>("file_count").max(0) as u64),
         pending_changes: Some(r.get::<i64, _>("pending_count").max(0) as u64),
     })

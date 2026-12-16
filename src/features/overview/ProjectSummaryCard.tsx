@@ -5,6 +5,7 @@ import {
   RefreshCw,
   ChevronRight,
   FileCode,
+  XCircle,
 } from 'lucide-react';
 import { SyncRootDto } from '../../types/dto';
 import { StatusBadge, Button } from '../../components/common/UIComponents';
@@ -68,6 +69,24 @@ export function ProjectSummaryCard({
           <StatusBadge status={root.status} pulse={isSyncing} />
         </div>
       </div>
+
+      {root.status === 'ERROR' && (
+        <div
+          role="alert"
+          className="mt-3 flex items-start gap-2 rounded-xl border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-800 dark:border-rose-800 dark:bg-rose-950/40 dark:text-rose-300"
+          onClick={(event) => event.stopPropagation()}
+        >
+          <XCircle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+          <div className="min-w-0">
+            <p className="break-words">{root.lastErrorMessage || '同步未能完成，请在同步历史中查看详情'}</p>
+            {(root.lastErrorCode || root.lastErrorAt) && (
+              <p className="mt-0.5 font-mono text-[11px] opacity-75">
+                {[root.lastErrorCode, root.lastErrorAt ? new Date(root.lastErrorAt).toLocaleString() : ''].filter(Boolean).join(' · ')}
+              </p>
+            )}
+          </div>
+        </div>
+      )}
 
       {/* Card Footer Actions */}
       <div

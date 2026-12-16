@@ -48,6 +48,9 @@ export interface SyncRootDto {
   pollIntervalSeconds: number;
   debounceMs: number;
   lastSyncAt?: number;
+  lastErrorCode?: string;
+  lastErrorMessage?: string;
+  lastErrorAt?: number;
   fileCount?: number;
   pendingChanges?: number;
 }

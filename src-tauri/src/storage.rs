@@ -179,15 +179,47 @@ impl Database {
         })
     }
 
-    pub async fn finish_sync(&self, root_id: &str, status: &str) -> AppResult<()> {
-        sqlx::query("UPDATE sync_roots SET sync_status=?,last_sync_at=?,updated_at=? WHERE id=?")
+    /// 记录本次同步的结果；status 不是 ERROR 时清空上一次失败原因。
+    pub async fn finish_sync(
+        &self,
+        root_id: &str,
+        status: &str,
+        error: Option<(&str, &str)>,
+    ) -> AppResult<()> {
+        let now = unix_ms();
+        let (code, message) = match error {
+            Some((code, message)) => (Some(code), Some(message)),
+            None => (None, None),
+        };
+        sqlx::query("UPDATE sync_roots SET sync_status=?,last_sync_at=?,updated_at=?,last_error_code=?,last_error_message=?,last_error_at=? WHERE id=?")
             .bind(status)
-            .bind(unix_ms())
-            .bind(unix_ms())
+            .bind(now)
+            .bind(now)
+            .bind(code)
+            .bind(message)
+            .bind(code.map(|_| now))
             .bind(root_id)
             .execute(&self.pool)
             .await?;
         Ok(())
+    }
+
+    /// 取该项目最近一条仍未解决的失败/阻止任务的错误，用于说明同步异常的原因。
+    pub async fn root_failure_reason(&self, root_id: &str) -> AppResult<Option<(String, String)>> {
+        let row = sqlx::query(
+            "SELECT last_error_code,last_error_message FROM sync_tasks WHERE root_id=? AND status IN ('FAILED','BLOCKED','RETRY_WAIT') AND last_error_code IS NOT 'REMOTE_TRASH_ACKNOWLEDGED' AND (last_error_code IS NOT NULL OR last_error_message IS NOT NULL) ORDER BY updated_at DESC LIMIT 1",
+        )
+        .bind(root_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row.map(|row| {
+            (
+                row.get::<Option<String>, _>("last_error_code")
+                    .unwrap_or_else(|| "SYNC_FAILED".to_owned()),
+                row.get::<Option<String>, _>("last_error_message")
+                    .unwrap_or_else(|| "同步未能完成，请在同步历史中查看详情".to_owned()),
+            )
+        }))
     }
 
     pub async fn recover_interrupted(&self) -> AppResult<()> {
@@ -200,4 +232,59 @@ impl Database {
     }
 
 
+}
+
+#[cfg(test)]
+mod root_error_tests {
+    use super::*;
+
+    async fn memory_db() -> Database {
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(SqliteConnectOptions::new().in_memory(true).foreign_keys(false))
+            .await
+            .unwrap();
+        sqlx::migrate!("./migrations").run(&pool).await.unwrap();
+        Database { pool, path: PathBuf::new() }
+    }
+
+    #[tokio::test]
+    async fn failed_sync_reason_is_saved_and_cleared_after_recovery() {
+        let db = memory_db().await;
+        sqlx::query("INSERT INTO sync_roots(id,remote_project_id,account_id,name,local_path,remote_path,created_at,updated_at) VALUES ('root','p','a','n','C:/p','/p',1,1)")
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        db.finish_sync("root", "ERROR", Some(("DAV_CONNECTION_FAILED", "无法连接 WebDAV 服务")))
+            .await
+            .unwrap();
+        let root = db.roots().await.unwrap().remove(0);
+        assert_eq!(root.status, "ERROR");
+        assert_eq!(root.last_error_code.as_deref(), Some("DAV_CONNECTION_FAILED"));
+        assert_eq!(root.last_error_message.as_deref(), Some("无法连接 WebDAV 服务"));
+        assert!(root.last_error_at.is_some());
+
+        db.finish_sync("root", "IDLE", None).await.unwrap();
+        let root = db.roots().await.unwrap().remove(0);
+        assert_eq!(root.status, "IDLE");
+        assert!(root.last_error_code.is_none());
+        assert!(root.last_error_message.is_none());
+        assert!(root.last_error_at.is_none());
+    }
+
+    #[tokio::test]
+    async fn root_failure_reason_uses_latest_unresolved_task_error() {
+        let db = memory_db().await;
+        let action = SyncAction::UploadNew;
+        let (id, _) = db.prepare_task("root", "notes.md", &action, 4, Some("hash"), None, None).await.unwrap();
+        db.set_task(&id, TaskStatus::Failed, 0, Some(("DAV_AUTH_FAILED", "WebDAV 登录失败")))
+            .await
+            .unwrap();
+        assert_eq!(
+            db.root_failure_reason("root").await.unwrap(),
+            Some(("DAV_AUTH_FAILED".to_owned(), "WebDAV 登录失败".to_owned()))
+        );
+        db.set_task(&id, TaskStatus::Pending, 0, None).await.unwrap();
+        assert_eq!(db.root_failure_reason("root").await.unwrap(), None);
+    }
 }

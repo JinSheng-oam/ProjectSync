@@ -399,8 +399,37 @@ impl SyncCoordinator {
         } else {
             "IDLE"
         };
+        let failure = if status == "ERROR" {
+            match result.as_ref() {
+                Err(error) => Some((error.code.clone(), error.message.clone())),
+                Ok(_) => match self.db.root_failure_reason(root_id).await.ok().flatten() {
+                    Some(reason) => Some(reason),
+                    None => Some((
+                        "SYNC_FAILED".to_owned(),
+                        format!(
+                            "{} 个文件同步失败，{} 个文件被阻止，请在同步历史中查看详情",
+                            summary.failed, summary.blocked
+                        ),
+                    )),
+                },
+            }
+        } else {
+            None
+        };
+        if let Some((code, message)) = &failure {
+            tracing::warn!(root_id = %root_id, code = %code, message = %message, "sync pass finished with error");
+        }
         if current_root.is_some() {
-            let _ = self.db.finish_sync(root_id, status).await;
+            let _ = self
+                .db
+                .finish_sync(
+                    root_id,
+                    status,
+                    failure
+                        .as_ref()
+                        .map(|(code, message)| (code.as_str(), message.as_str())),
+                )
+                .await;
         }
         summary.finished_at = Some(unix_ms());
         self.emit(
