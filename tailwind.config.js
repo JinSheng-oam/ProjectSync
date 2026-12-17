@@ -75,7 +75,16 @@ export default {
         'glow-indigo': '0 0 16px rgba(79, 70, 229, 0.2)',
         'soft-coral': '0 4px 12px rgba(217, 70, 53, 0.2)',
         'glow-amber': '0 0 16px rgba(217, 119, 6, 0.18)',
-      }
+      },
+      keyframes: {
+        shimmer: {
+          '0%': { transform: 'translateX(-150%)' },
+          '100%': { transform: 'translateX(450%)' },
+        },
+      },
+      animation: {
+        shimmer: 'shimmer 1.6s ease-in-out infinite',
+      },
     },
   },
   plugins: [],

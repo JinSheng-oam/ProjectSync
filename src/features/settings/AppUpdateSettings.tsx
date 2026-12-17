@@ -1,24 +1,71 @@
-import { useEffect, useState } from 'react';
-import { Download, RefreshCw } from 'lucide-react';
+import { useEffect, useRef, useState } from 'react';
+import { Download, RefreshCw, ShieldCheck } from 'lucide-react';
 import { Button } from '../../components/common/UIComponents';
 import { SelectMenu } from '../../components/common/SelectMenu';
 import { api } from '../../services/api';
 import type { AppUpdateController } from './useAppUpdates';
 
+function formatBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return '0 B';
+  if (bytes < 1024) return `${Math.round(bytes)} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(bytes < 10 * 1024 ? 1 : 0)} KB`;
+  return `${(bytes / 1024 / 1024).toFixed(1)} MB`;
+}
+
+function formatRemaining(seconds: number): string {
+  if (!Number.isFinite(seconds) || seconds <= 0) return '';
+  if (seconds < 60) return `${Math.max(1, Math.ceil(seconds))} 秒`;
+  const minutes = Math.floor(seconds / 60);
+  const rest = Math.ceil(seconds % 60);
+  return rest > 0 ? `${minutes} 分 ${rest} 秒` : `${minutes} 分钟`;
+}
+
 export function AppUpdateSettings({ updates }: { updates: AppUpdateController }) {
   const { snapshot, request, download, savedPath, error } = updates;
   const [proxyMode, setProxyMode] = useState('system');
   const [proxyUrl, setProxyUrl] = useState('');
+  const [speed, setSpeed] = useState(0);
+  const sample = useRef<{ at: number; received: number } | null>(null);
   useEffect(() => {
     if (!snapshot) return;
     setProxyMode(snapshot.proxyMode);
     setProxyUrl(snapshot.proxyUrl);
   }, [snapshot?.proxyMode, snapshot?.proxyUrl]);
+  useEffect(() => {
+    if (!download) {
+      sample.current = null;
+      setSpeed(0);
+      return;
+    }
+    const now = Date.now();
+    const verifying = download.total <= 0 || download.received >= download.total;
+    if (verifying) {
+      sample.current = { at: now, received: download.received };
+      setSpeed(0);
+      return;
+    }
+    const previous = sample.current;
+    if (!previous) {
+      sample.current = { at: now, received: download.received };
+      return;
+    }
+    const elapsed = now - previous.at;
+    if (elapsed < 250) return;
+    const instant = ((download.received - previous.received) / elapsed) * 1000;
+    sample.current = { at: now, received: download.received };
+    setSpeed((current) => (current > 0 ? Math.round(current * 0.65 + instant * 0.35) : Math.round(instant)));
+  }, [download]);
   if (!api.isTauri) return null;
 
   const result = snapshot?.result;
   const checking = snapshot?.checking || request === 'check';
-  const progress = download ? Math.floor(download.received / download.total * 100) : 0;
+  const progress = download && download.total > 0
+    ? Math.min(100, Math.floor((download.received / download.total) * 100))
+    : 0;
+  const verifying = download !== null && (download.total <= 0 || download.received >= download.total);
+  const remaining = !verifying && download && speed > 0
+    ? formatRemaining(Math.max(0, download.total - download.received) / speed)
+    : '';
   return (
     <section className="space-y-4 rounded-2xl border border-slate-200 bg-white p-5 shadow-soft-sm dark:border-slate-800 dark:bg-slate-900">
       <div className="flex flex-wrap items-center justify-between gap-3">
@@ -109,10 +156,49 @@ export function AppUpdateSettings({ updates }: { updates: AppUpdateController })
         </div>
       )}
       {download && (
-        <div className="space-y-1.5 text-xs">
-          <p role="status">{progress === 100 ? '正在校验并保存安装包…' : `正在下载 ${progress}%`}</p>
-          <progress aria-label={download.name} value={download.received} max={download.total}
-            className="h-2 w-full accent-indigo-600" />
+        <div className="space-y-3 rounded-xl border border-slate-200 bg-slate-50 p-3.5 text-xs dark:border-slate-700 dark:bg-slate-800/50">
+          <div className="flex items-center justify-between gap-3">
+            <div className="flex min-w-0 items-center gap-2.5">
+              <span className={`flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border ${verifying ? 'border-emerald-200 bg-emerald-50 text-emerald-600 dark:border-emerald-800 dark:bg-emerald-950/60 dark:text-emerald-300' : 'border-indigo-200 bg-indigo-50 text-indigo-600 dark:border-indigo-800 dark:bg-indigo-950/60 dark:text-indigo-300'}`}>
+                {verifying ? <ShieldCheck className="h-4 w-4" /> : <Download className="h-4 w-4" />}
+              </span>
+              <div className="min-w-0">
+                <p role="status" className="truncate font-medium text-slate-900 dark:text-slate-100">
+                  {verifying ? '正在校验并保存安装包…' : '正在下载安装包'}
+                </p>
+                <p className="mt-0.5 truncate font-mono text-[11px] text-slate-500 dark:text-slate-400" title={download.name}>{download.name}</p>
+              </div>
+            </div>
+            <span className="shrink-0 font-mono text-lg font-semibold tabular-nums leading-none text-indigo-700 dark:text-indigo-300">
+              {progress}<span className="ml-0.5 text-[11px] font-medium text-slate-500 dark:text-slate-400">%</span>
+            </span>
+          </div>
+          <div
+            role="progressbar"
+            aria-label={download.name}
+            aria-valuemin={0}
+            aria-valuemax={100}
+            aria-valuenow={progress}
+            aria-valuetext={`${progress}%`}
+            className="relative h-2.5 w-full overflow-hidden rounded-full bg-slate-200/90 dark:bg-slate-700/80"
+          >
+            <div
+              className={`relative h-full overflow-hidden rounded-full bg-gradient-to-r from-indigo-500 via-indigo-500 to-violet-500 transition-[width] duration-300 ease-out ${verifying ? 'animate-pulse' : ''}`}
+              style={{ width: `${progress}%` }}
+            >
+              {!verifying && progress > 0 && (
+                <span aria-hidden="true" className="pointer-events-none absolute inset-y-0 left-0 w-1/3 animate-shimmer bg-gradient-to-r from-transparent via-white/45 to-transparent motion-reduce:animate-none" />
+              )}
+            </div>
+          </div>
+          <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1 font-mono text-[11px] text-slate-500 dark:text-slate-400">
+            <span className="tabular-nums">{formatBytes(download.received)} / {formatBytes(download.total)}</span>
+            <span className="tabular-nums">
+              {verifying
+                ? 'SHA-256 完整性校验'
+                : [speed > 0 ? `${formatBytes(speed)}/s` : '', remaining ? `剩余约 ${remaining}` : ''].filter(Boolean).join(' · ') || '准备接收数据…'}
+            </span>
+          </div>
         </div>
       )}
       {savedPath && (
