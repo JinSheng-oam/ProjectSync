@@ -143,13 +143,12 @@ export function AppUpdateSettings({ updates }: { updates: AppUpdateController })
       {result?.status === 'available' && (
         <div className="space-y-2 border-t border-slate-200 pt-3 dark:border-slate-700">
           <p className="text-sm font-medium">新版本 {result.version}</p>
-          {result.installers.length > 1 && <p className="text-xs text-slate-600 dark:text-slate-300">请选择与当前安装相同的格式。</p>}
           <div className="flex flex-wrap gap-2">
             {result.installers.map((installer) => (
               <Button key={installer.name} variant="primary" size="sm" disabled={!!request || !!checking}
                 onClick={() => void updates.downloadInstaller(result.version, installer)} className="gap-1.5">
                 <Download className="h-3.5 w-3.5" />
-                下载 {installer.name.endsWith('.msi') ? 'MSI' : 'EXE'} · {(installer.size / 1024 / 1024).toFixed(1)} MB
+                下载安装包 · {(installer.size / 1024 / 1024).toFixed(1)} MB
               </Button>
             ))}
           </div>

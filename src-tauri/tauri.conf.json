@@ -35,15 +35,22 @@
       "icons/projectsync-v2/128x128@2x.png",
       "icons/projectsync-v2/icon.ico"
     ],
-    "targets": ["nsis", "msi"],
+    "targets": ["nsis"],
     "shortDescription": "Safe bidirectional project file sync over WebDAV",
     "category": "Utility",
     "windows": {
       "nsis": {
-        "installerHooks": "./windows/installer-hooks.nsh"
-      },
-      "wix": {
-        "fragmentPaths": ["./windows/installer-directory.wxs"]
+        "template": "./windows/nsis/installer-branded.nsi",
+        "installerHooks": "./windows/installer-hooks.nsh",
+        "installerIcon": "./icons/projectsync-v2/icon.ico",
+        "uninstallerIcon": "./icons/projectsync-v2/icon.ico",
+        "headerImage": "./windows/nsis/branding/header.bmp",
+        "sidebarImage": "./windows/nsis/branding/sidebar.bmp",
+        "uninstallerHeaderImage": "./windows/nsis/branding/header.bmp",
+        "languages": ["SimpChinese"],
+        "customLanguageFiles": {
+          "SimpChinese": "./windows/nsis/languages/SimpChinese.nsh"
+        }
       }
     }
   }

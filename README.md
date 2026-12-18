@@ -20,12 +20,12 @@ AI 同步范围建议会发送相对路径和需求；AI 冲突合并会向配�
 .\start.ps1
 ```
 
-构建 NSIS 或 MSI 安装包可运行 `.\build-installer.ps1`。本地开发页面使用 `http://localhost:1421`；浏览器预览使用模拟数据，真实 WebDAV 同步在桌面应用中运行。
+构建 NSIS 安装包可运行 `.\build-installer.ps1`。本地开发页面使用 `http://localhost:1421`；浏览器预览使用模拟数据，真实 WebDAV 同步在桌面应用中运行。
 
-桌面版可在 **常规设置 → 应用更新** 手动检查版本，也可关闭自动检查。更新安装包经 SHA-256 校验后保存到 Windows「下载」目录，退出应用后手动运行安装包即可更新。
+桌面版可在 **常规设置 → 应用更新** 手动检查版本，也可关闭自动检查。更新安装包经 SHA-256 校验后保存到 Windows「下载」目录，点击「立即安装并重启」即可静默安装并自动重新打开。
 
-发布更新时，统一更新 `src-tauri/tauri.conf.json`、`src-tauri/Cargo.toml` 和 `package.json` 中的版本号，将构建生成的 EXE 或 MSI 原名上传至匹配的 GitHub 正式 Release（如 `v1.1.0`），并将该 Release 设为最新。
+发布更新时，统一更新 `src-tauri/tauri.conf.json`、`src-tauri/Cargo.toml` 和 `package.json` 中的版本号，将构建生成的 EXE 原名上传至匹配的 GitHub 正式 Release（如 `v1.1.4`），并将该 Release 设为最新。Windows 只发布一个 NSIS `.exe` 安装包。
 
-运行 `reinstall.bat` 或在 PowerShell 7 中运行 `.\reinstall.ps1`，会从当前源码重新打包。脚本按现有安装选择 MSI 或 NSIS（全新安装默认 NSIS），打包成功后请求 ProjectSync 退出，再安装新生成的包。可加 `-WhatIf` 查看计划。
+运行 `reinstall.bat` 或在 PowerShell 7 中运行 `.\reinstall.ps1`，会从当前源码重新打包。脚本使用 NSIS 安装包，打包成功后请求 ProjectSync 退出，再安装新生成的包。可加 `-WhatIf` 查看计划。
 
 开发构建缓存可用 `pwsh -NoProfile -File .\clean-build-cache.ps1` 预览。默认只检查调试增量缓存；可通过 `-Scope Debug` 选择整个调试构建目录，或使用 `-Scope ReleaseIncremental` 选择发布增量缓存。添加 `-Execute` 后仍须输入 `DELETE` 才会清理，且需先关闭 Cargo 和 Rust 编译进程。清理后下次构建会重新编译；发布安装包和同步数据不会被清理。

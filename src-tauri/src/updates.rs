@@ -357,7 +357,7 @@ fn match_downloaded_installer<'a>(
 ) -> Option<&'a Installer> {
     let name = path.file_name()?.to_str()?;
     let extension = path.extension()?.to_str()?;
-    if !extension.eq_ignore_ascii_case("exe") && !extension.eq_ignore_ascii_case("msi") {
+    if !extension.eq_ignore_ascii_case("exe") {
         return None;
     }
     let unsuffixed = strip_unique_suffix(name);
@@ -398,19 +398,11 @@ fn launch_installer(installer: &Path, executable: &Path) -> AppResult<()> {
 }
 
 fn restart_command(installer: &Path, executable: &Path) -> String {
-    let silent = if installer
-        .extension()
-        .and_then(|extension| extension.to_str())
-        .is_some_and(|extension| extension.eq_ignore_ascii_case("msi"))
-    {
-        format!(
-            "start \"\" /wait msiexec /i \"{}\" /quiet /norestart",
-            installer.display()
-        )
-    } else {
-        format!("start \"\" /wait \"{}\" /S", installer.display())
-    };
-    format!("{silent} & start \"\" \"{}\"", executable.display())
+    format!(
+        "start \"\" /wait \"{}\" /S & start \"\" \"{}\"",
+        installer.display(),
+        executable.display()
+    )
 }
 
 async fn fetch_release(client: &Client, current: &Version) -> AppResult<UpdateResult> {
@@ -580,37 +572,30 @@ fn select_installers(
     if !version.cmp_precedence(current).is_gt() {
         return Ok(UpdateResult::Current);
     }
-    let expected_names = [
-        format!("ProjectSync_{version}_{architecture}-setup.exe"),
-        format!("ProjectSync_{version}_{architecture}_en-US.msi"),
-    ];
+    let expected_name = format!("ProjectSync_{version}_{architecture}-setup.exe");
     let mut installers = Vec::new();
-    for name in expected_names {
-        let Some(asset) = release.assets.iter().find(|asset| {
-            asset.name == name
-                && asset.state == "uploaded"
-                && (1..=MAX_INSTALLER).contains(&asset.size)
-        }) else {
-            continue;
-        };
-        let Some(sha256) = asset.digest.as_deref().and_then(parse_sha256) else {
-            continue;
-        };
-        let mut url = Url::parse(&format!(
-            "https://github.com/{REPOSITORY}/releases/download/"
-        ))
-        .expect("static GitHub URL");
-        url.path_segments_mut()
-            .expect("GitHub URL has path")
-            .pop_if_empty()
-            .push(&release.tag_name)
-            .push(&name);
-        installers.push(Installer {
-            name,
-            size: asset.size,
-            sha256,
-            url,
-        });
+    if let Some(asset) = release.assets.iter().find(|asset| {
+        asset.name == expected_name
+            && asset.state == "uploaded"
+            && (1..=MAX_INSTALLER).contains(&asset.size)
+    }) {
+        if let Some(sha256) = asset.digest.as_deref().and_then(parse_sha256) {
+            let mut url = Url::parse(&format!(
+                "https://github.com/{REPOSITORY}/releases/download/"
+            ))
+            .expect("static GitHub URL");
+            url.path_segments_mut()
+                .expect("GitHub URL has path")
+                .pop_if_empty()
+                .push(&release.tag_name)
+                .push(&expected_name);
+            installers.push(Installer {
+                name: expected_name,
+                size: asset.size,
+                sha256,
+                url,
+            });
+        }
     }
     let version = version.to_string();
     if installers.is_empty() {
@@ -898,6 +883,7 @@ mod tests {
         assert!(downloaded("ProjectSync_1.2.1_x64-setup-1a2b3c4d.exe").is_some());
         assert!(downloaded("ProjectSync_1.2.1_x64-setup.zip").is_none());
         assert!(downloaded("ProjectSync_1.2.1_x64-setup-1a2b3c4d5e6f7890.exe").is_none());
+        assert!(downloaded("ProjectSync_1.2.1_x64_en-US.msi").is_none());
         assert!(downloaded("unrelated.exe").is_none());
     }
 
@@ -910,13 +896,6 @@ mod tests {
             ),
             "start \"\" /wait \"C:/Users/x/Downloads/ProjectSync_1.2.1_x64-setup.exe\" /S & start \"\" \"D:/SoftWare/ProjectSync/projectsync.exe\""
         );
-        let msi = restart_command(
-            Path::new("C:/Users/x/Downloads/ProjectSync_1.2.1_x64_en-US.msi"),
-            Path::new("D:/SoftWare/ProjectSync/projectsync.exe"),
-        );
-        assert!(msi.starts_with(
-            "start \"\" /wait msiexec /i \"C:/Users/x/Downloads/ProjectSync_1.2.1_x64_en-US.msi\" /quiet /norestart & "
-        ));
     }
 
     #[test]
@@ -944,9 +923,10 @@ mod tests {
         let UpdateResult::Available { installers, .. } = result else {
             panic!("expected update")
         };
-        assert_eq!(installers.len(), 2);
+        assert_eq!(installers.len(), 1);
+        assert_eq!(installers[0].name, "ProjectSync_1.10.0_x64-setup.exe");
         assert_eq!(installers[0].url.as_str(), "https://github.com/JinSheng-oam/ProjectSync/releases/download/v1.10.0/ProjectSync_1.10.0_x64-setup.exe");
-        assert_eq!(installers[1].sha256, [0xab; 32]);
+        assert_eq!(installers[0].sha256, [0xab; 32]);
     }
 
     fn serve_once(body: &'static [u8]) -> Url {

@@ -105,18 +105,13 @@ try {
 
     $config = Get-Content -LiteralPath (Join-Path $PSScriptRoot 'src-tauri\tauri.conf.json') -Raw | ConvertFrom-Json
     $version = [version]$config.version
-    $isMsi = $false
     $installLocation = ''
     if ($registrations.Count -eq 1) {
         $entry = $registrations[0]
-        $isMsi = $entry.GetValue('WindowsInstaller') -eq 1
-        if ($isMsi) {
-            $productCode = [guid]::Empty
-            if (-not [guid]::TryParseExact($entry.PSChildName, 'B', [ref]$productCode) -or
-                $entry.Name -notlike 'HKEY_LOCAL_MACHINE\*') {
-                throw '安装记录不是可识别的系统范围 MSI，请使用对应范围的安装包。'
-            }
-        } elseif ($entry.Name -ne "HKEY_CURRENT_USER\$uninstallKey\ProjectSync") {
+        if ($entry.GetValue('WindowsInstaller') -eq 1) {
+            throw '检测到旧版 MSI 安装记录。ProjectSync 现在仅提供 NSIS 安装包，请先在 Windows「已安装的应用」中卸载旧版后重试。'
+        }
+        if ($entry.Name -ne "HKEY_CURRENT_USER\$uninstallKey\ProjectSync") {
             throw '检测到非当前用户的 NSIS 安装或未知安装记录。请使用对应范围的安装包。'
         }
         $installedVersion = [string]$entry.GetValue('DisplayVersion')
@@ -132,13 +127,12 @@ try {
     }
 
     $bundleDir = Join-Path $PSScriptRoot 'src-tauri\target\release\bundle'
-    $bundleFile = if ($isMsi) { "msi\ProjectSync_${version}_x64_en-US.msi" } else { "nsis\ProjectSync_${version}_x64-setup.exe" }
+    $bundleFile = "nsis\ProjectSync_${version}_x64-setup.exe"
     $installerPath = Join-Path $bundleDir $bundleFile
-    $buildOption = if ($isMsi) { '-MsiOnly' } else { '-NsisOnly' }
     if (-not $PSCmdlet.ShouldProcess($installerPath, '从当前源码重新打包，关闭 ProjectSync 后安装')) { return }
 
     $buildStarted = [DateTime]::UtcNow
-    & (Join-Path $PSHOME 'pwsh.exe') -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'build-installer.ps1') $buildOption
+    & (Join-Path $PSHOME 'pwsh.exe') -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'build-installer.ps1')
     if ($LASTEXITCODE -ne 0) { throw "打包失败（退出码 $LASTEXITCODE），已停止安装。" }
     $installer = Get-Item -LiteralPath $installerPath -ErrorAction SilentlyContinue
     if (-not $installer -or $installer.PSIsContainer -or $installer.Length -eq 0 -or
@@ -147,22 +141,12 @@ try {
     }
 
     Stop-InstalledProjectSync $installLocation
-    if ($isMsi) {
-        $msiArgs = @('/i', ('"{0}"' -f $installerPath), '/passive', '/norestart',
-            ('INSTALLDIR="{0}"' -f $installLocation))
-        $result = Start-Process -FilePath (Join-Path ([Environment]::SystemDirectory) 'msiexec.exe') -ArgumentList $msiArgs -Wait -PassThru
-    } else {
-        $result = Start-Process -FilePath $installerPath -ArgumentList '/S' -WindowStyle Hidden -Wait -PassThru
-    }
-    if ($isMsi -and $result.ExitCode -eq 3010) {
-        Write-Host 'MSI 安装已完成，需重启 Windows 后生效。'
-        return
-    }
+    $result = Start-Process -FilePath $installerPath -ArgumentList '/S' -WindowStyle Hidden -Wait -PassThru
     if ($result.ExitCode -ne 0) { throw "安装程序退出码：$($result.ExitCode)。" }
 
     $installed = @(Get-ProjectSyncRegistration $registryRoots)
-    if ($installed.Count -ne 1 -or ($installed[0].GetValue('WindowsInstaller') -eq 1) -ne $isMsi) {
-        throw '安装程序已退出，但无法确认唯一且匹配的安装记录。'
+    if ($installed.Count -ne 1 -or $installed[0].GetValue('WindowsInstaller') -eq 1) {
+        throw '安装程序已退出，但无法确认唯一的 NSIS 安装记录。'
     }
     $location = ([string]$installed[0].GetValue('InstallLocation')).Trim('"')
     if (-not $location -or $installed[0].GetValue('DisplayVersion') -ne $version.ToString() -or

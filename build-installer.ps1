@@ -1,10 +1,7 @@
 ﻿#Requires -Version 7.0
 
-[CmdletBinding(DefaultParameterSetName = 'All')]
-param(
-    [Parameter(ParameterSetName = 'NSIS')][switch]$NsisOnly,
-    [Parameter(ParameterSetName = 'MSI')][switch]$MsiOnly
-)
+[CmdletBinding()]
+param()
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
@@ -71,36 +68,22 @@ if (-not $rustToolchain) {
 $env:RUSTUP_TOOLCHAIN = $rustToolchain
 & (Join-Path $projectRoot 'initialize-msvc.ps1')
 Write-Host "Using Rust toolchain: $rustToolchain"
-Write-Host 'Building ProjectSync installers...'
+Write-Host 'Building ProjectSync NSIS installer...'
 
-$buildArgs = @('tauri', 'build')
-if ($NsisOnly) { $buildArgs += @('--bundles', 'nsis') }
-if ($MsiOnly) { $buildArgs += @('--bundles', 'msi') }
-& $pnpmCommand.Source @buildArgs
+& $pnpmCommand.Source tauri build --bundles nsis
 if ($LASTEXITCODE -ne 0) {
     exit $LASTEXITCODE
 }
 
-$bundleRoot = Join-Path $projectRoot 'src-tauri\target\release\bundle'
-$artifactDirectories = @(
-    @{ Path = (Join-Path $bundleRoot 'nsis'); Pattern = 'ProjectSync_*_x64-setup.exe' },
-    @{ Path = (Join-Path $bundleRoot 'msi'); Pattern = 'ProjectSync_*_x64_en-US.msi' }
-)
-if ($NsisOnly) { $artifactDirectories = @($artifactDirectories[0]) }
-if ($MsiOnly) { $artifactDirectories = @($artifactDirectories[1]) }
-$artifacts = foreach ($directory in $artifactDirectories) {
-    $artifact = Get-ChildItem -LiteralPath $directory.Path -File -Filter $directory.Pattern |
-        Sort-Object LastWriteTime -Descending |
-        Select-Object -First 1
-    if (-not $artifact) {
-        throw "Tauri build completed without creating $($directory.Pattern) in $($directory.Path)"
-    }
-    $artifact
+$bundleDirectory = Join-Path $projectRoot 'src-tauri\target\release\bundle\nsis'
+$artifact = Get-ChildItem -LiteralPath $bundleDirectory -File -Filter 'ProjectSync_*_x64-setup.exe' |
+    Sort-Object LastWriteTime -Descending |
+    Select-Object -First 1
+if (-not $artifact) {
+    throw "Tauri build completed without creating ProjectSync_*_x64-setup.exe in $bundleDirectory"
 }
 
+$file = Get-Item -LiteralPath $artifact
 Write-Host ''
 Write-Host 'Installer build completed:'
-foreach ($artifact in $artifacts) {
-    $file = Get-Item -LiteralPath $artifact
-    Write-Host ("{0} ({1:N2} MB)" -f $file.FullName, ($file.Length / 1MB))
-}
+Write-Host ("{0} ({1:N2} MB)" -f $file.FullName, ($file.Length / 1MB))
